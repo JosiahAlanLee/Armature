@@ -1,5 +1,11 @@
 [workspace]
-members = ["crates/armature-core", "crates/armature-geometry", "crates/armature-export", "crates/armature-cli"]
+members = [
+    "crates/armature-core",
+    "crates/armature-geometry",
+    "crates/armature-export",
+    "crates/armature-render",
+    "crates/armature-cli",
+]
 resolver = "2"
 
 [workspace.package]

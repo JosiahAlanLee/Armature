@@ -1,0 +1,11 @@
+[package]
+name = "armature-render"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+armature-core = { path = "../armature-core" }
+
+[dev-dependencies]
+armature-geometry = { path = "../armature-geometry" }
