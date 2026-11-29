@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "gemini/**", "matrix/**", "claude/**"]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-matrix:
+    name: ${{ matrix.os }} (${{ matrix.toolchain }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-14, windows-latest]
+        toolchain: [stable, "1.75.0"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust ${{ matrix.toolchain }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          components: rustfmt, clippy
+
+      - name: Record host architecture and compiler version
+        shell: bash
+        run: |
+          uname -a
+          rustc -vV
+          cargo -vV
+
+      - name: Check formatting on Wave 2 owned crates (armature-render, armature-cli)
+        if: matrix.toolchain == 'stable'
+        run: cargo fmt -p armature-render -p armature-cli -- --check
+
+      - name: Run workspace unit tests (offline + locked)
+        run: cargo test --workspace --locked --offline
+
+      - name: Build release workspace binaries (offline + locked)
+        run: cargo build --workspace --release --locked --offline
+
+      - name: Run strict Clippy on Wave 2 owned crates
+        if: matrix.toolchain == 'stable'
+        run: cargo clippy -p armature-render -p armature-cli --no-deps --all-targets --locked --offline -- -D warnings
+
+      - name: Smoke-test CLI build, conditioning, comparison, and byte determinism
+        shell: bash
+        run: |
+          ./target/release/armature validate cuirass
+          ./target/release/armature validate cuirass --master
+          ./target/release/armature build cuirass out/cuirass.glb
+          ./target/release/armature condition cuirass out/cond_a --size 256 --camera-normals --material-masks
+          ./target/release/armature condition cuirass out/cond_b --size 256 --camera-normals --material-masks
+          diff -r out/cond_a out/cond_b
+          ./target/release/armature compare cuirass out/cmp --size 256
