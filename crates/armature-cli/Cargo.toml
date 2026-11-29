@@ -1,0 +1,14 @@
+[package]
+name = "armature-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "armature"
+path = "src/main.rs"
+
+[dependencies]
+armature-core = { path = "../armature-core" }
+armature-geometry = { path = "../armature-geometry" }
+armature-export = { path = "../armature-export" }
