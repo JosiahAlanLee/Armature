@@ -10,7 +10,6 @@ use armature_core::{dot, Role, Scene};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 
@@ -18,8 +17,6 @@ const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 pub const PALETTE_BG_RGB: [u8; 3] = [16, 18, 22];
 /// Reserved opaque RGB8 flat-+Z background color for `<view>_normal_camera.png` (`silhouette == 0`).
 pub const CAMERA_NORMAL_BG_RGB: [u8; 3] = [128, 128, 255];
-
-static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
@@ -1447,15 +1444,110 @@ fn write_single_view_passes(
     ))
 }
 
-/// Atomically stage output files into a sibling temporary directory and replace `out_dir` only
-/// after all files and manifests succeed.
-///
-/// Overwrite policy:
-/// - Rejects empty paths, root/`.`/`..` paths, or paths pointing to an existing regular file.
-/// - On failure, cleans up the temporary staging directory and leaves any existing `out_dir` intact
-///   (never publishing a partial directory or misleading manifest).
-/// - On success, swaps the staging directory into `out_dir` and removes any previous `out_dir`
-///   contents so stale files from earlier runs never persist.
+fn existing_output_dir(out_dir: &Path) -> Result<bool, String> {
+    let metadata = match fs::symlink_metadata(out_dir) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(format!("failed to inspect '{}': {err}", out_dir.display())),
+    };
+    if !metadata.is_dir() {
+        return Err(format!(
+            "output path '{}' exists and is not a directory",
+            out_dir.display()
+        ));
+    }
+    let canon_out = out_dir.canonicalize().map_err(|err| err.to_string())?;
+    let canon_cwd = std::env::current_dir()
+        .and_then(|dir| dir.canonicalize())
+        .map_err(|err| err.to_string())?;
+    if canon_cwd.starts_with(&canon_out) {
+        return Err("refusing to overwrite current working directory or its ancestor".into());
+    }
+    Ok(true)
+}
+
+fn ensure_replaceable_bundle(dir: &Path) -> Result<(), String> {
+    let refuse = || {
+        format!(
+            "refusing to replace '{}': expected an empty directory or an Armature bundle containing only files listed in its manifest; choose a dedicated output directory",
+            dir.display()
+        )
+    };
+    let mut names = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|err| err.to_string())? {
+        let entry = entry.map_err(|err| err.to_string())?;
+        if !entry.file_type().map_err(|err| err.to_string())?.is_file() {
+            return Err(refuse());
+        }
+        names.push(entry.file_name().into_string().map_err(|_| refuse())?);
+    }
+    if names.is_empty() {
+        return Ok(());
+    }
+
+    let (manifest, schemas): (_, &[_]) = if names.iter().any(|n| n == "conditioning_manifest.json")
+    {
+        (
+            "conditioning_manifest.json",
+            &["armature.conditioning.v0.1", "armature.conditioning.v0.2"],
+        )
+    } else if names.iter().any(|n| n == "comparison_manifest.json") {
+        ("comparison_manifest.json", &["armature.comparison.v0.2"])
+    } else {
+        return Err(refuse());
+    };
+    let json = fs::read_to_string(dir.join(manifest)).map_err(|err| err.to_string())?;
+    let schema = json
+        .lines()
+        .nth(1)
+        .and_then(|line| line.trim().strip_prefix("\"schema\": \""))
+        .and_then(|value| value.strip_suffix("\","));
+    if !schema.is_some_and(|schema| schemas.contains(&schema)) {
+        return Err(refuse());
+    }
+
+    // Armature emits the data filenames as unescaped JSON strings.
+    let strings: BTreeSet<_> = json.split('"').skip(1).step_by(2).collect();
+    if names.iter().any(|name| {
+        name != manifest
+            && (!(name.ends_with(".png") || name.ends_with(".f32"))
+                || !strings.contains(name.as_str()))
+    }) {
+        return Err(refuse());
+    }
+    Ok(())
+}
+
+struct StagedOutput {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl StagedOutput {
+    fn restore_previous(&mut self, out_dir: &Path, error: String) -> String {
+        let previous = self.path.join("previous");
+        if let Err(restore) = fs::rename(&previous, out_dir) {
+            self.keep = true;
+            return format!(
+                "{error}; could not restore the previous output ({restore}); it is saved at '{}'",
+                previous.display()
+            );
+        }
+        error
+    }
+}
+
+impl Drop for StagedOutput {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+/// Stage a bundle beside `out_dir` and publish it only after all writes succeed.
+/// Existing directories may be replaced when they are empty or contain only files
+/// named in their Armature manifest. Reruns remove obsolete files from the previous bundle.
 pub fn publish_staged_dir<T>(
     out_dir: &Path,
     write_fn: impl FnOnce(&Path) -> Result<T, String>,
@@ -1469,75 +1561,51 @@ pub fn publish_staged_dir<T>(
         .filter(|s| !s.is_empty() && *s != "." && *s != "..")
         .ok_or("output directory must name a concrete target folder (not '/', '.', or '..')")?;
 
-    if let Ok(meta) = fs::symlink_metadata(out_dir) {
-        if !meta.is_dir() {
-            return Err(format!(
-                "output path '{}' exists and is not a directory",
-                out_dir.display()
-            ));
-        }
-    }
-
     let parent = match out_dir.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
+    // Inspect the directory entry itself, even when the caller supplied a trailing slash.
+    let target = parent.join(leaf);
+    let out_dir = target.as_path();
+    if existing_output_dir(out_dir)? {
+        ensure_replaceable_bundle(out_dir)?;
+    }
+
     fs::create_dir_all(parent).map_err(|e| format!("failed to create parent directory: {e}"))?;
 
-    if let (Ok(canon_out), Ok(canon_cwd)) = (
-        out_dir.canonicalize(),
-        std::env::current_dir().and_then(|d| d.canonicalize()),
-    ) {
-        if canon_cwd.starts_with(&canon_out) {
-            return Err("refusing to overwrite current working directory or its ancestor".into());
-        }
-    }
-
-    let pid = std::process::id();
-    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let stage_dir: PathBuf = parent.join(format!(".armature_stage_{leaf}_{pid}_{seq}"));
-    let backup_dir: PathBuf = parent.join(format!(".armature_prev_{leaf}_{pid}_{seq}"));
-
-    if stage_dir.exists() {
-        let _ = fs::remove_dir_all(&stage_dir);
-    }
-    fs::create_dir(&stage_dir).map_err(|e| {
+    // Creating the same sibling directory exclusively serializes writers to this destination.
+    let staging_path = parent.join(format!(".armature_stage_{leaf}"));
+    fs::create_dir(&staging_path).map_err(|err| {
         format!(
-            "failed to create staging directory '{}': {e}",
-            stage_dir.display()
+            "failed to reserve staging directory '{}': {err}",
+            staging_path.display()
         )
     })?;
-
-    let result = write_fn(&stage_dir);
-    let value = match result {
-        Ok(v) => v,
-        Err(err) => {
-            let _ = fs::remove_dir_all(&stage_dir);
-            return Err(err);
-        }
+    let mut staging = StagedOutput {
+        path: staging_path,
+        keep: false,
     };
+    let stage_dir = staging.path.join("new");
+    let backup_dir = staging.path.join("previous");
+    fs::create_dir(&stage_dir).map_err(|err| err.to_string())?;
+    let value = write_fn(&stage_dir)?;
 
-    let had_existing = out_dir.exists();
+    let had_existing = existing_output_dir(out_dir)?;
     if had_existing {
-        if backup_dir.exists() {
-            let _ = fs::remove_dir_all(&backup_dir);
+        fs::rename(out_dir, &backup_dir)
+            .map_err(|err| format!("failed to move previous output directory aside: {err}"))?;
+        if let Err(err) = ensure_replaceable_bundle(&backup_dir) {
+            return Err(staging.restore_previous(out_dir, err));
         }
-        fs::rename(out_dir, &backup_dir).map_err(|e| {
-            let _ = fs::remove_dir_all(&stage_dir);
-            format!("failed to move previous output directory aside: {e}")
-        })?;
     }
 
-    if let Err(e) = fs::rename(&stage_dir, out_dir) {
+    if let Err(err) = fs::rename(&stage_dir, out_dir) {
+        let err = format!("failed to publish staged output directory: {err}");
         if had_existing {
-            let _ = fs::rename(&backup_dir, out_dir);
+            return Err(staging.restore_previous(out_dir, err));
         }
-        let _ = fs::remove_dir_all(&stage_dir);
-        return Err(format!("failed to publish staged output directory: {e}"));
-    }
-
-    if had_existing {
-        let _ = fs::remove_dir_all(&backup_dir);
+        return Err(err);
     }
     Ok(value)
 }
@@ -1745,6 +1813,31 @@ pub fn render_and_write_six_views_streaming(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staging_rejects_concurrent_publishers_and_preserves_new_destination_files() {
+        let root = std::env::temp_dir().join(format!("armature_publish_{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let out = root.join("conditioned");
+        let sentinel = out.join("keep.txt");
+
+        let result = publish_staged_dir(&out, |stage| {
+            let concurrent = publish_staged_dir(&out, |_| Ok(()));
+            assert!(concurrent
+                .unwrap_err()
+                .contains("reserve staging directory"));
+            fs::write(stage.join("result.txt"), b"staged result").unwrap();
+            fs::create_dir(&out).unwrap();
+            fs::write(&sentinel, b"keep me").unwrap();
+            Ok(())
+        });
+
+        assert!(result.unwrap_err().contains("refusing to replace"));
+        assert_eq!(fs::read(sentinel).unwrap(), b"keep me");
+        assert!(!out.join("result.txt").exists());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
     use crate::RenderOptions;
 
     fn make_custom_png(width: u32, height: u32, color_type: u8, idat_zlib: &[u8]) -> Vec<u8> {

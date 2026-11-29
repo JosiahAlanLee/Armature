@@ -277,7 +277,7 @@ pub fn resolve_material_mask_ids(
     Ok(ids)
 }
 
-fn checked_png_pass_peak_and_out(
+pub(crate) fn checked_png_pass_peak_and_out(
     pixels: usize,
     width: usize,
     height: usize,
@@ -307,6 +307,27 @@ fn checked_png_pass_peak_and_out(
         .and_then(|v| v.checked_add(compressed_bound))
         .ok_or("PNG working-set overflow")?;
     Ok((peak, compressed_bound))
+}
+
+pub(crate) fn check_bundle_output_budget(
+    per_view_bytes: usize,
+    num_views: usize,
+    max_output_bytes: usize,
+) -> Result<usize, String> {
+    let bytes = per_view_bytes
+        .checked_mul(num_views)
+        .and_then(|v| v.checked_add(64 * 1024))
+        .ok_or("cumulative output byte overflow")?;
+    if bytes > max_output_bytes {
+        return Err(format!(
+            "worst-case output size ({:.2} MiB = {} B) exceeds max_output_bytes ({:.2} MiB = {} B); reduce output size or raise budget",
+            bytes as f64 / (1024.0 * 1024.0),
+            bytes,
+            max_output_bytes as f64 / (1024.0 * 1024.0),
+            max_output_bytes
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Estimate and validate memory + output byte budgets for rendering `retained_views` concurrently
@@ -443,19 +464,13 @@ pub fn estimate_working_set_bytes(
         ));
     }
 
-    let worst_case_output_bytes = per_view_out_bytes
-        .checked_mul(num_output_views)
-        .and_then(|v| v.checked_add(64 * 1024))
-        .ok_or("cumulative output byte overflow")?;
-    if cond.is_some() && worst_case_output_bytes > limits.max_output_bytes {
-        return Err(format!(
-            "worst-case output size ({:.2} MiB = {} B) exceeds max_output_bytes ({:.2} MiB = {} B); reduce --size or mask count, or raise budget",
-            worst_case_output_bytes as f64 / (1024.0 * 1024.0),
-            worst_case_output_bytes,
-            limits.max_output_bytes as f64 / (1024.0 * 1024.0),
-            limits.max_output_bytes
-        ));
-    }
+    let output_limit = if cond.is_some() {
+        limits.max_output_bytes
+    } else {
+        usize::MAX
+    };
+    let worst_case_output_bytes =
+        check_bundle_output_budget(per_view_out_bytes, num_output_views, output_limit)?;
 
     Ok(WorkingSetEstimate {
         pixels_per_view: pixels,

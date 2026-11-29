@@ -19,13 +19,13 @@ armature compare cuirass <out_dir> [--size <px>] [--framing <union|reference>] \
 ```
 
 - **Pre-flight validation**: Arguments, scene validity (`Scene::validate`, closed positive-volume `Role::Surface` shells), mask IDs, and aggregate memory/output byte budgets are checked before allocating raster buffers or touching `<out_dir>`.
-- **Staging & overwrite policy (`publish_staged_dir`)**: Outputs are written to a sibling directory `.armature_stage_<name>_<pid>_<seq>`, with `conditioning_manifest.json` / `comparison_manifest.json` written last. On any error, the staging directory is removed and any previous `<out_dir>` remains intact (no partial outputs or misleading manifest). On completion, any prior `<out_dir>` is moved aside, the staged directory is renamed into place, and the prior directory is deleted so stale files from earlier flag combinations never persist. Paths naming files, `.`, `..`, `/`, or an ancestor of the working directory are rejected.
+- **Staging & overwrite policy (`publish_staged_dir`)**. Each output reserves a sibling staging directory named `.armature_stage_<name>`. The manifest is written last. A destination must be new, empty, or an Armature bundle containing only regular files named in its manifest. A successful rerun replaces the bundle and removes obsolete passes. If publication fails after moving the previous bundle, Armature attempts to restore it. If restoration fails, the error gives the preserved backup path. Paths naming files, `.`, `..`, `/`, or an ancestor of the working directory are rejected.
 
 ## 2. Bounded Memory Accounting & Codec Hardening (`W2-R2`)
 
 - **Working-buffer & output budgets (`RenderLimits`, `estimate_working_set_bytes`)**:
   - Default `max_working_bytes`: `128 MiB` (`134,217,728` B), configurable via `--max-memory-mib <mib>` or `RenderLimits::with_max_working_bytes`.
-  - Default `max_output_bytes`: `512 MiB` (scales automatically to `max(512 MiB, 4 * max_working_bytes)` when larger jobs are requested).
+  - The default `max_output_bytes` is `512 MiB` and scales to `max(512 MiB, 4 * max_working_bytes)` for larger jobs. Conditioning and comparison check their encoded pass bounds and a 64 KiB manifest allowance before rendering.
   - Pre-allocation checked arithmetic sums concurrently retained `RenderPass` buffers (`P * 25` B with `flat_color`, `P * 21` B without) plus peak single-pass encoder staging, PNG scanline filter buffers, `256 KiB` LZ77 hash tables, and worst-case `9/8` fixed-Huffman output bounds.
   - At `1024×1024`, streaming six-view conditioning estimates `~37.8 MiB` working memory (fits comfortably inside `128 MiB`), whereas `render_six_views` retaining all six `1024²` views (`150.0 MiB`) or a `4096²` single view (`>400 MiB`) is rejected upfront with an actionable diagnostic unless a higher budget is explicitly passed.
   - Note: `max_working_bytes` bounds estimated raster/encoder heap buffers, distinct from total OS process RSS (`VmHWM` includes binary text, stack, and allocator arenas; measured at `36.7–42.7 MiB` for `1024²` streaming runs on Linux `x86_64`).
