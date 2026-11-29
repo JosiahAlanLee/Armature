@@ -41,8 +41,8 @@ Compare options (compares game cuirass reference vs master cuirass candidate):
 
 Notes:
   Fixtures are constructed procedurally in memory (arbitrary GLB import is not yet supported).
-  Condition and compare stage outputs into a temporary sibling directory and atomically replace
-  <out_dir> only after all passes and the manifest succeed, preventing stale or partial outputs.";
+  Condition and compare stage outputs beside <out_dir> before publishing.
+  Use a new or empty directory, or an Armature output bundle with no extra files.";
 
 fn build_validated_cuirass(master: bool) -> Result<Scene, String> {
     let scene = armature_geometry::cuirass(master)?;
@@ -397,6 +397,36 @@ mod tests {
 
     fn svec(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn cli_preserves_unrelated_files_in_output_directories() {
+        let root = env::temp_dir().join(format!("armature_cli_outputs_{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        for (cmd, manifest) in [
+            ("condition", "conditioning_manifest.json"),
+            ("compare", "comparison_manifest.json"),
+        ] {
+            let out = root.join(cmd);
+            fs::create_dir(&out).unwrap();
+            let sentinel = out.join("cuirass.glb");
+            let args = svec(&[cmd, "cuirass", out.to_str().unwrap(), "--size", "32"]);
+
+            fs::write(&sentinel, b"unrelated export").unwrap();
+            assert!(run_args(&args).unwrap_err().contains("refusing to replace"));
+            assert_eq!(fs::read(&sentinel).unwrap(), b"unrelated export");
+            assert!(!out.join(manifest).exists());
+
+            fs::remove_file(&sentinel).unwrap();
+            run_args(&args).unwrap();
+            let previous = fs::read(out.join(manifest)).unwrap();
+            let extra = out.join("front_user_notes.png");
+            fs::write(&extra, b"unrelated image").unwrap();
+            assert!(run_args(&args).unwrap_err().contains("refusing to replace"));
+            assert_eq!(fs::read(&extra).unwrap(), b"unrelated image");
+            assert_eq!(fs::read(out.join(manifest)).unwrap(), previous);
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

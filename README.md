@@ -17,7 +17,7 @@ cargo run -p armature-cli --release --offline -- condition cuirass out/master --
 cargo run -p armature-cli --release --offline -- compare cuirass out/compare --size 1024
 ```
 
-Fixtures are constructed procedurally in memory (arbitrary GLB import is not yet implemented). `--master` increases structural shell tessellation (`39,584` vs `8,152` triangles); ornamentation, UVs, vertex normals, skeletons, and animation clips remain scheduled for subsequent milestones. `condition` and `compare` render one view at a time within a configurable working-buffer budget (`128 MiB` default via `--max-memory-mib`) and stage outputs atomically before replacing `<out_dir>`.
+Fixtures are constructed procedurally in memory (arbitrary GLB import is not yet implemented). `--master` increases structural shell tessellation (`39,584` vs `8,152` triangles); ornamentation, UVs, vertex normals, skeletons, and animation clips remain scheduled for subsequent milestones. `condition` and `compare` render one view at a time within a configurable working-buffer budget (`128 MiB` default via `--max-memory-mib`). Use a new or empty output directory, or an existing Armature bundle with only files listed in its manifest.
 
 - [Scene contract v0.1](docs/scene-contract.md)
 - [Original renderer handoff (R1)](docs/renderer-handoff.md)

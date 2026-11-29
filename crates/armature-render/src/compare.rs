@@ -2,6 +2,7 @@
 //! out-of-frame detection, and lossless difference-mask generation (Wave 2 W2-R4).
 
 use crate::{
+    check_bundle_output_budget, checked_png_pass_peak_and_out,
     encode::{fmt_v3, png_rgb8, publish_staged_dir},
     estimate_working_set_bytes, render_view, scene_renderable_bounds, six_view_cameras_from_bounds,
     Camera, CardinalView, FramingConfig, RenderLimits, RenderOptions, RenderPass,
@@ -593,19 +594,9 @@ pub fn compare_and_write_six_views(
         flat_color: false,
         cull_mode: crate::CullMode::Back,
     };
-    let mut diff_cond = crate::ConditioningOptions::r1_legacy();
-    diff_cond.render = ropts;
-    diff_cond.material_palette_png = cfg.write_diff_masks;
-    // Account 2 live RenderPasses + RGB8 diff-mask encoder scratch!
-    let est = estimate_working_set_bytes(
-        (cfg.framing.width, cfg.framing.height),
-        (2, 0),
-        None,
-        ropts,
-        0,
-        limits,
-    )?;
-    if cfg.write_diff_masks {
+    let (width, height) = (cfg.framing.width, cfg.framing.height);
+    let est = estimate_working_set_bytes((width, height), (2, 0), None, ropts, 0, limits)?;
+    let mask_output_bytes = if cfg.write_diff_masks {
         let extra_rgb = est
             .pixels_per_view
             .checked_mul(10)
@@ -614,7 +605,22 @@ pub fn compare_and_write_six_views(
         if est.retained_pass_bytes.saturating_add(extra_rgb) > limits.max_working_bytes {
             return Err("comparison + diff-mask working buffers exceed max_working_bytes".into());
         }
-    }
+        checked_png_pass_peak_and_out(
+            est.pixels_per_view,
+            width as usize,
+            height as usize,
+            3,
+            true,
+        )?
+        .1
+    } else {
+        0
+    };
+    check_bundle_output_budget(
+        mask_output_bytes,
+        CardinalView::ALL.len(),
+        limits.max_output_bytes,
+    )?;
 
     let SharedComparisonSetup {
         ref_sum,
@@ -787,5 +793,33 @@ mod tests {
             depth_mae < 0.25,
             "unexpectedly high cuirass depth MAE: {depth_mae}"
         );
+    }
+
+    #[test]
+    fn comparison_checks_output_budget_before_publishing() {
+        let root =
+            std::env::temp_dir().join(format!("armature_compare_budget_{}", std::process::id()));
+        let scene = quad_scene(5.0, -4.0, 4.0, -4.0, 4.0);
+        let mut cfg = ComparisonConfig::square(32);
+        let mut limits = RenderLimits {
+            max_output_bytes: 64 * 1024,
+            ..RenderLimits::default()
+        };
+
+        let error = compare_and_write_six_views(&root, &scene, &scene, &cfg, limits).unwrap_err();
+        assert!(error.contains("max_output_bytes"));
+        assert!(!root.exists());
+
+        cfg.write_diff_masks = false;
+        limits.max_output_bytes = 1;
+        let error = compare_and_write_six_views(&root, &scene, &scene, &cfg, limits).unwrap_err();
+        assert!(error.contains("max_output_bytes"));
+        assert!(!root.exists());
+
+        limits.max_output_bytes = 64 * 1024;
+        compare_and_write_six_views(&root, &scene, &scene, &cfg, limits).unwrap();
+        assert!(root.join("comparison_manifest.json").is_file());
+        assert!(!root.join("front_diff_mask.png").exists());
+        fs::remove_dir_all(root).unwrap();
     }
 }
