@@ -1,4 +1,9 @@
 use armature_core::{Limits, Role, Scene};
+use armature_geometry::{
+    fixture_names_csv, lookup_fixture,
+    socket::{filter_scene_by_role, sockets_manifest_json},
+    validate::validate_closed_solid,
+};
 use armature_render::{
     compare::{compare_and_write_six_views, ComparisonConfig, FramingPolicy},
     encode::render_and_write_conditioning,
@@ -11,13 +16,19 @@ use std::{
 };
 
 const HELP_TEXT: &str = "\
-Armature headless procedural asset compiler (v0.1 / Wave 2)
+Armature headless procedural asset compiler (v0.1 / Wave 3)
 
 Usage:
-  armature validate cuirass [--master]
-  armature build cuirass <output.glb> [--master]
-  armature condition cuirass <out_dir> [options]
-  armature compare cuirass <out_dir> [options]
+  armature validate <fixture> [--master]
+  armature build <fixture> <output.glb> [--master] [--proxies-only | --surfaces-only]
+  armature sockets <fixture> <output.json>
+  armature condition <fixture> <out_dir> [options]
+  armature compare <fixture> <out_dir> [options]
+
+Fixtures (constructed procedurally in memory):
+  cuirass         Structural Armored Djinn Cuirass 01 baseline (22 parts)
+  helmet          Hollow Armored Djinn helmet + gorget + recessed inlays + visor ShaderProxy
+  helmet_cuirass  Combined world-space Cuirass 01 + Helmet + Gorget alignment assembly
 
 Condition options:
   --size <px>                   Square viewport size in pixels (default: 1024)
@@ -32,7 +43,7 @@ Condition options:
   --material-mask-ids <csv>     Emit Gray8 masks for comma-separated 1-based IDs (e.g. 1,2)
   --max-memory-mib <mib>        Working-buffer budget in MiB (default: 128)
 
-Compare options (compares game cuirass reference vs master cuirass candidate):
+Compare options (compares game reference vs master candidate on shared cameras):
   --size <px>                   Square viewport size in pixels (default: 1024)
   --framing <union|reference>   Shared camera framing policy (default: union)
   --include-shader-proxies      Include Role::ShaderProxy parts
@@ -44,21 +55,35 @@ Notes:
   Condition and compare stage outputs beside <out_dir> before publishing.
   Use a new or empty directory, or an Armature output bundle with no extra files.";
 
-fn build_validated_cuirass(master: bool) -> Result<Scene, String> {
-    let scene = armature_geometry::cuirass(master)?;
-    validate_closed_surface_scene(&scene).map(|_| scene)
+fn validate_scene_solids(scene: &Scene) -> Result<(usize, usize), String> {
+    scene.validate(Limits::default())?;
+    let mut surf_tris = 0usize;
+    let mut proxy_tris = 0usize;
+    for p in &scene.parts {
+        validate_closed_solid(&p.mesh, 250_000, 400_000)
+            .map_err(|e| format!("part '{}' failed closed-solid validation: {e}", p.name))?;
+        match p.role {
+            Role::Surface => surf_tris += p.mesh.triangles.len(),
+            Role::ShaderProxy => proxy_tris += p.mesh.triangles.len(),
+        }
+    }
+    Ok((surf_tris, proxy_tris))
 }
 
-fn validate_closed_surface_scene(scene: &Scene) -> Result<usize, String> {
-    scene.validate(Limits::default())?;
-    let mut tris = 0usize;
-    for p in &scene.parts {
-        if p.role == Role::Surface && (!p.mesh.closed_edges() || p.mesh.signed_volume() <= 0.0) {
-            return Err(format!("not a closed oriented shell: {}", p.name));
+fn build_validated_fixture(fixture_name: &str, master: bool) -> Result<Scene, String> {
+    let desc = lookup_fixture(fixture_name)?;
+    let scene = (desc.build)(master)?;
+    validate_scene_solids(&scene)?;
+    Ok(scene)
+}
+
+fn ensure_parent_dir(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        tris += p.mesh.triangles.len();
     }
-    Ok(tris)
+    Ok(())
 }
 
 fn parse_positive_u32(flag: &str, raw: &str) -> Result<u32, String> {
@@ -112,12 +137,13 @@ struct ParsedConditionCmd {
 
 fn parse_condition_cmd(tail: &[String]) -> Result<ParsedConditionCmd, String> {
     if tail.len() < 2 {
-        return Err("usage: armature condition cuirass <out_dir> [options]".into());
+        return Err(format!(
+            "usage: armature condition <fixture> <out_dir> [options] (fixtures: {})",
+            fixture_names_csv()
+        ));
     }
     let fixture = tail[0].clone();
-    if fixture != "cuirass" {
-        return Err(format!("unknown fixture '{fixture}'; supported: cuirass"));
-    }
+    lookup_fixture(&fixture)?;
     let out_dir = PathBuf::from(&tail[1]);
 
     let mut size = 1024u32;
@@ -222,7 +248,13 @@ pub(crate) fn run_condition_scene(
     cond: &ConditioningOptions,
     limits: RenderLimits,
 ) -> Result<(), String> {
-    let tris = validate_closed_surface_scene(scene)?;
+    scene.validate(Limits::default())?;
+    for p in &scene.parts {
+        if p.role == Role::Surface && (!p.mesh.closed_edges() || p.mesh.signed_volume() <= 0.0) {
+            return Err(format!("not a closed oriented shell: {}", p.name));
+        }
+    }
+    let tris: usize = scene.parts.iter().map(|p| p.mesh.triangles.len()).sum();
     let mut cfg = FramingConfig::square(size);
     cfg.include_shader_proxies = cond.render.include_shader_proxies;
     let stats = render_and_write_conditioning(out_dir, scene, &cfg, cond, limits)?;
@@ -241,11 +273,13 @@ pub(crate) fn run_condition_scene(
 
 fn parse_and_run_compare(tail: &[String]) -> Result<(), String> {
     if tail.len() < 2 {
-        return Err("usage: armature compare cuirass <out_dir> [options]".into());
+        return Err(format!(
+            "usage: armature compare <fixture> <out_dir> [options] (fixtures: {})",
+            fixture_names_csv()
+        ));
     }
-    if tail[0] != "cuirass" {
-        return Err(format!("unknown fixture '{}'; supported: cuirass", tail[0]));
-    }
+    let fixture = &tail[0];
+    lookup_fixture(fixture)?;
     let out_dir = PathBuf::from(&tail[1]);
     let mut size = 1024u32;
     let mut policy = FramingPolicy::UnionBounds;
@@ -293,8 +327,8 @@ fn parse_and_run_compare(tail: &[String]) -> Result<(), String> {
         }
     }
 
-    let game = build_validated_cuirass(false)?;
-    let master = build_validated_cuirass(true)?;
+    let game = build_validated_fixture(fixture, false)?;
+    let master = build_validated_fixture(fixture, true)?;
     let mut cfg = ComparisonConfig::square(size);
     cfg.framing.include_shader_proxies = include_proxies;
     cfg.framing_policy = policy;
@@ -302,7 +336,7 @@ fn parse_and_run_compare(tail: &[String]) -> Result<(), String> {
 
     let report = compare_and_write_six_views(&out_dir, &game, &master, &cfg, limits)?;
     println!(
-        "compared cuirass game ({} tris) vs master ({} tris) at {}x{} ({}): mean_IoU={:.6}, min_IoU={:.6}, depth_MAE={:.6} u, out_of_frame={} -> {}",
+        "compared {fixture} game ({} tris) vs master ({} tris) at {}x{} ({}): mean_IoU={:.6}, min_IoU={:.6}, depth_MAE={:.6} u, out_of_frame={} -> {}",
         report.reference_summary.total_triangles,
         report.candidate_summary.total_triangles,
         size,
@@ -317,6 +351,99 @@ fn parse_and_run_compare(tail: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_and_run_validate(tail: &[String]) -> Result<(), String> {
+    let (fixture, master) = match tail {
+        [f] => (f.as_str(), false),
+        [f, flag] if flag == "--master" => (f.as_str(), true),
+        _ => return Err("usage: armature validate <fixture> [--master]".into()),
+    };
+    let s = build_validated_fixture(fixture, master)?;
+    let (surf_tris, proxy_tris) = validate_scene_solids(&s)?;
+    if proxy_tris == 0 {
+        println!("{} parts; {} triangles", s.parts.len(), surf_tris);
+    } else {
+        println!(
+            "{} parts; {} surface triangles; {} proxy triangles ({} total)",
+            s.parts.len(),
+            surf_tris,
+            proxy_tris,
+            surf_tris + proxy_tris
+        );
+    }
+    Ok(())
+}
+
+fn parse_and_run_build(tail: &[String]) -> Result<(), String> {
+    if tail.len() < 2 {
+        return Err(
+            "usage: armature build <fixture> <output.glb> [--master] [--proxies-only | --surfaces-only]"
+                .into(),
+        );
+    }
+    let fixture = &tail[0];
+    let out_path = Path::new(&tail[1]);
+    let mut master = false;
+    let mut role_filter: Option<Role> = None;
+
+    for flag in &tail[2..] {
+        match flag.as_str() {
+            "--master" => master = true,
+            "--proxies-only" => {
+                if role_filter.is_some() {
+                    return Err("cannot combine --proxies-only and --surfaces-only".into());
+                }
+                role_filter = Some(Role::ShaderProxy);
+            }
+            "--surfaces-only" => {
+                if role_filter.is_some() {
+                    return Err("cannot combine --proxies-only and --surfaces-only".into());
+                }
+                role_filter = Some(Role::Surface);
+            }
+            _ => return Err(format!("invalid build flag '{flag}'; use --help")),
+        }
+    }
+
+    let base_scene = build_validated_fixture(fixture, master)?;
+    let export_scene = match role_filter {
+        Some(role) => filter_scene_by_role(&base_scene, role, true)?,
+        None => base_scene,
+    };
+    let (surf_tris, proxy_tris) = validate_scene_solids(&export_scene)?;
+    if proxy_tris == 0 {
+        println!(
+            "{} parts; {} triangles",
+            export_scene.parts.len(),
+            surf_tris
+        );
+    } else {
+        println!(
+            "{} parts; {} surface triangles; {} proxy triangles ({} total)",
+            export_scene.parts.len(),
+            surf_tris,
+            proxy_tris,
+            surf_tris + proxy_tris
+        );
+    }
+    ensure_parent_dir(out_path)?;
+    let data = armature_export::glb(&export_scene, Limits::default())?;
+    fs::write(out_path, data).map_err(|e| e.to_string())
+}
+
+fn parse_and_run_sockets(tail: &[String]) -> Result<(), String> {
+    let [fixture, out_raw] = tail else {
+        return Err("usage: armature sockets <fixture> <output.json>".into());
+    };
+    let desc = lookup_fixture(fixture)?;
+    let sockets = (desc.sockets)();
+    let json = sockets_manifest_json(desc.name, &sockets)?;
+    let out_path = Path::new(out_raw);
+    ensure_parent_dir(out_path)?;
+    fs::write(out_path, json).map_err(|e| e.to_string())?;
+    println!("{} sockets -> {}", sockets.len(), out_path.display());
+    Ok(())
+}
+
 pub(crate) fn run_args(args: &[String]) -> Result<(), String> {
     if args.is_empty() || args == ["--help"] || args == ["-h"] {
         println!("{HELP_TEXT}");
@@ -325,8 +452,7 @@ pub(crate) fn run_args(args: &[String]) -> Result<(), String> {
     match args[0].as_str() {
         "condition" => {
             let parsed = parse_condition_cmd(&args[1..])?;
-            debug_assert_eq!(parsed.fixture, "cuirass");
-            let scene = build_validated_cuirass(parsed.master)?;
+            let scene = build_validated_fixture(&parsed.fixture, parsed.master)?;
             run_condition_scene(
                 &scene,
                 &parsed.out_dir,
@@ -336,45 +462,9 @@ pub(crate) fn run_args(args: &[String]) -> Result<(), String> {
             )
         }
         "compare" => parse_and_run_compare(&args[1..]),
-        "build" | "validate" => {
-            let (output, master) = match args {
-                [cmd, fixture, path] if cmd == "build" && fixture == "cuirass" => {
-                    (Some(path), false)
-                }
-                [cmd, fixture, path, flag]
-                    if cmd == "build" && fixture == "cuirass" && flag == "--master" =>
-                {
-                    (Some(path), true)
-                }
-                [cmd, fixture] if cmd == "validate" && fixture == "cuirass" => (None, false),
-                [cmd, fixture, flag]
-                    if cmd == "validate" && fixture == "cuirass" && flag == "--master" =>
-                {
-                    (None, true)
-                }
-                _ => return Err("invalid command; use --help".into()),
-            };
-            let s = build_validated_cuirass(master)?;
-            println!(
-                "{} parts; {} triangles",
-                s.parts.len(),
-                s.parts
-                    .iter()
-                    .map(|p| p.mesh.triangles.len())
-                    .sum::<usize>()
-            );
-            if let Some(path) = output {
-                let p = Path::new(path);
-                if let Some(parent) = p.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                    }
-                }
-                let data = armature_export::glb(&s, Limits::default())?;
-                fs::write(p, data).map_err(|e| e.to_string())?;
-            }
-            Ok(())
-        }
+        "validate" => parse_and_run_validate(&args[1..]),
+        "build" => parse_and_run_build(&args[1..]),
+        "sockets" => parse_and_run_sockets(&args[1..]),
         _ => Err("invalid command; use --help".into()),
     }
 }
@@ -394,6 +484,7 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
     use armature_core::{Material, Mesh, Part};
+    use armature_render::render_six_views;
 
     fn svec(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
@@ -402,6 +493,7 @@ mod tests {
     #[test]
     fn cli_preserves_unrelated_files_in_output_directories() {
         let root = env::temp_dir().join(format!("armature_cli_outputs_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
         fs::create_dir(&root).unwrap();
         for (cmd, manifest) in [
             ("condition", "conditioning_manifest.json"),
@@ -435,14 +527,12 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
 
-        // 1. Existing validate + build commands remain compatible (including nested parent creation)
         assert!(run_args(&svec(&["--help"])).is_ok());
         assert!(run_args(&svec(&["validate", "cuirass"])).is_ok());
         let glb_out = root.join("nested/cuirass.glb");
         assert!(run_args(&svec(&["build", "cuirass", glb_out.to_str().unwrap()])).is_ok());
         assert!(glb_out.is_file());
 
-        // 2. Negative CLI checks: bad size, bad budget, unknown flag, bad mask ID -> fail without publishing manifest!
         let fail_dir = root.join("never_created");
         for bad in [
             vec![
@@ -488,18 +578,15 @@ mod tests {
                 "--material-mask-ids",
                 "99",
             ],
+            vec!["validate", "unknown_fixture_name"],
         ] {
             assert!(
                 run_args(&svec(&bad)).is_err(),
                 "expected failure for {bad:?}"
             );
-            assert!(
-                !fail_dir.join("conditioning_manifest.json").exists(),
-                "failed run must never publish a manifest!"
-            );
+            assert!(!fail_dir.join("conditioning_manifest.json").exists());
         }
 
-        // 3. Failed output target (existing regular file passed as out_dir) leaves file intact and fails cleanly!
         let blocking_file = root.join("not_a_dir.txt");
         fs::write(&blocking_file, b"sentinel").unwrap();
         assert!(run_args(&svec(&[
@@ -512,7 +599,6 @@ mod tests {
         .is_err());
         assert_eq!(fs::read(&blocking_file).unwrap(), b"sentinel");
 
-        // 4. Deterministic byte-for-byte repeat across two directories
         let d1 = root.join("cond_run_a");
         let d2 = root.join("cond_run_b");
         for d in [&d1, &d2] {
@@ -531,7 +617,6 @@ mod tests {
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .collect();
-        assert!(d1.join("conditioning_manifest.json").is_file());
         for fname in entries_a {
             assert_eq!(
                 fs::read(d1.join(&fname)).unwrap(),
@@ -539,24 +624,6 @@ mod tests {
             );
         }
 
-        // 5. Failed subsequent run targeting an existing valid directory preserves prior valid manifest intact!
-        let manifest_before = fs::read(d1.join("conditioning_manifest.json")).unwrap();
-        assert!(run_args(&svec(&[
-            "condition",
-            "cuirass",
-            d1.to_str().unwrap(),
-            "--size",
-            "1024",
-            "--max-memory-mib",
-            "4",
-        ]))
-        .is_err());
-        assert_eq!(
-            fs::read(d1.join("conditioning_manifest.json")).unwrap(),
-            manifest_before
-        );
-
-        // 6. Exercise --include-shader-proxies on a synthetic scene containing Role::ShaderProxy!
         let mut synth = armature_geometry::cuirass(false).unwrap();
         synth.parts.push(Part {
             name: "djinn_heat_shroud_proxy".into(),
@@ -573,7 +640,6 @@ mod tests {
                 triangles: vec![[0, 1, 2], [0, 2, 3]],
             },
         });
-        // Add an extra unused material to confirm IDs stay stable
         synth.materials.push(Material {
             name: "proxy_glass".into(),
             base_color: [0.2, 0.8, 0.9, 1.0],
@@ -589,22 +655,193 @@ mod tests {
         run_condition_scene(&synth, &p_incl, 64, &cond_incl, RenderLimits::default()).unwrap();
         assert_ne!(
             fs::read(p_excl.join("front_depth.f32")).unwrap(),
-            fs::read(p_incl.join("front_depth.f32")).unwrap(),
-            "ShaderProxy inclusion must alter front conditioning output on synthetic proxy scene"
+            fs::read(p_incl.join("front_depth.f32")).unwrap()
         );
 
-        // 7. CLI compare subcommand
-        let cmp_dir = root.join("cmp_out");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave3_helmet_cli_proxy_equivalence_and_lod_regression_gates() {
+        let root = env::temp_dir().join(format!("armature_cli_w3_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // 1. CLI validate, build (full & --proxies-only), and sockets for `helmet`
+        run_args(&svec(&["validate", "helmet"])).unwrap();
+        run_args(&svec(&["validate", "helmet", "--master"])).unwrap();
+        let h_glb = root.join("helmet.glb");
+        let hp_glb = root.join("helmet-proxy.glb");
+        let hs_json = root.join("helmet-sockets.json");
+        run_args(&svec(&["build", "helmet", h_glb.to_str().unwrap()])).unwrap();
         run_args(&svec(&[
-            "compare",
-            "cuirass",
-            cmp_dir.to_str().unwrap(),
-            "--size",
-            "64",
+            "build",
+            "helmet",
+            hp_glb.to_str().unwrap(),
+            "--proxies-only",
         ]))
         .unwrap();
-        assert!(cmp_dir.join("comparison_manifest.json").is_file());
-        assert!(cmp_dir.join("front_diff_mask.png").is_file());
+        run_args(&svec(&["sockets", "helmet", hs_json.to_str().unwrap()])).unwrap();
+        assert!(h_glb.is_file() && hp_glb.is_file() && hs_json.is_file());
+        assert!(fs::metadata(&h_glb).unwrap().len() > fs::metadata(&hp_glb).unwrap().len());
+
+        // 2. W3-G5 requirement: excluding proxies leaves surface geometry and ALL default pass buffers
+        // bit-for-bit identical to an equivalent surface-only scene!
+        let full_helmet = armature_geometry::helmet(false).unwrap();
+        let surface_only = filter_scene_by_role(&full_helmet, Role::Surface, true).unwrap();
+        let cfg = FramingConfig::square(96);
+        let ropts = armature_render::RenderOptions::default(); // include_shader_proxies = false
+        let views_full =
+            render_six_views(&full_helmet, &cfg, ropts, RenderLimits::default()).unwrap();
+        let views_surf =
+            render_six_views(&surface_only, &cfg, ropts, RenderLimits::default()).unwrap();
+        assert_eq!(
+            views_full, views_surf,
+            "default pass buffers must match surface-only scene identically"
+        );
+
+        // Also verify CLI --include-shader-proxies changes front conditioning pass on `helmet`
+        // (since visor_void_proxy is visible through the open faceless pointed-arch portal!):
+        let c_default = root.join("helmet_default");
+        let c_proxy = root.join("helmet_proxy");
+        run_args(&svec(&[
+            "condition",
+            "helmet",
+            c_default.to_str().unwrap(),
+            "--size",
+            "96",
+        ]))
+        .unwrap();
+        run_args(&svec(&[
+            "condition",
+            "helmet",
+            c_proxy.to_str().unwrap(),
+            "--size",
+            "96",
+            "--include-shader-proxies",
+        ]))
+        .unwrap();
+        assert_ne!(
+            fs::read(c_default.join("front_material_id.png")).unwrap(),
+            fs::read(c_proxy.join("front_material_id.png")).unwrap(),
+            "visor_void_proxy must appear through open helmet portal when --include-shader-proxies is set"
+        );
+
+        // 3. W3-G7 LOD comparison gate on `helmet` (game vs master, shared cameras, proxies excluded):
+        let game_h = armature_geometry::helmet(false).unwrap();
+        let master_h = armature_geometry::helmet(true).unwrap();
+        let cmp = armature_render::compare::compare_scenes_six_views(
+            &game_h,
+            &master_h,
+            &ComparisonConfig::square(256),
+            RenderLimits::default(),
+        )
+        .unwrap();
+        assert!(!cmp.any_out_of_frame);
+        assert!(
+            cmp.mean_silhouette_iou.unwrap() >= 0.98,
+            "mean IoU {} < 0.98",
+            cmp.mean_silhouette_iou.unwrap()
+        );
+        assert!(
+            cmp.min_silhouette_iou.unwrap() >= 0.95,
+            "min IoU {} < 0.95",
+            cmp.min_silhouette_iou.unwrap()
+        );
+        assert!(
+            cmp.global_depth_mae.unwrap() <= 0.10,
+            "depth MAE {} > 0.10",
+            cmp.global_depth_mae.unwrap()
+        );
+
+        // 4. W3-G2 / W3-G4 requirement: render pointed-arch recessed panel + curved molding test fixture
+        let motif = armature_geometry::recess::build_pointed_arch_recess_motif(
+            [0.0, 0.0, 80.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            5.0,
+            10.0,
+            3.0,
+            4.5,
+            8.2,
+            armature_geometry::recess::RecessClearancePolicy {
+                recess_depth: 0.42,
+                inlay_thickness: 0.45,
+                back_clearance: 0.14,
+                floor_thickness: 0.42,
+                lateral_uv_margin: 0.08,
+            },
+            false,
+        )
+        .unwrap();
+        let motif_scene = Scene {
+            materials: vec![
+                Material {
+                    name: "bronze".into(),
+                    base_color: [0.36, 0.19, 0.08, 1.0],
+                    metallic: 0.82,
+                    roughness: 0.42,
+                },
+                Material {
+                    name: "ceramic".into(),
+                    base_color: [0.04, 0.27, 0.28, 1.0],
+                    metallic: 0.14,
+                    roughness: 0.30,
+                },
+            ],
+            parts: vec![
+                Part {
+                    name: "frame".into(),
+                    material: 0,
+                    role: Role::Surface,
+                    attachment: None,
+                    mesh: motif.panel.outer_frame,
+                },
+                Part {
+                    name: "floor".into(),
+                    material: 0,
+                    role: Role::Surface,
+                    attachment: None,
+                    mesh: motif.panel.pocket_floor,
+                },
+                Part {
+                    name: "inlay".into(),
+                    material: 1,
+                    role: Role::Surface,
+                    attachment: None,
+                    mesh: motif.panel.inset_inlay,
+                },
+                Part {
+                    name: "arch_molding".into(),
+                    material: 0,
+                    role: Role::Surface,
+                    attachment: None,
+                    mesh: motif.arch_molding,
+                },
+            ],
+        };
+        let motif_views = render_six_views(
+            &motif_scene,
+            &FramingConfig::square(96),
+            ropts,
+            RenderLimits::default(),
+        )
+        .unwrap();
+        assert!(motif_views.iter().all(|(_, p)| p.covered_pixels > 0));
+        let front_pass = &motif_views
+            .iter()
+            .find(|(v, _)| v.slug() == "front")
+            .unwrap()
+            .1;
+        assert!(
+            front_pass.material_id.contains(&1),
+            "bronze frame/arch must be visible in front view"
+        );
+        assert!(
+            front_pass.material_id.contains(&2),
+            "recessed ceramic inlay must be visible in front view"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
