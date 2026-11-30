@@ -23,8 +23,8 @@ pub use bake::{
 };
 pub use contract::{
     build_proxy_fire_frame, compute_part_corners, to_glb_vec3, ChartInfo, CornerAttr,
-    FlattenedGlbPart, PartSurface, ProxyFireFrame, SmoothingPolicy, SurfaceLimits, SurfaceMeshSet,
-    SURFACE_SCHEMA_V01,
+    FlattenedGlbPart, FlattenedGlbPartWithOrig, PartSurface, ProxyFireFrame, SmoothingPolicy,
+    SurfaceLimits, SurfaceMeshSet, SURFACE_SCHEMA_V01,
 };
 pub use hash::{scene_connectivity_fingerprint, scene_surface_fingerprint, sha256_hex, Sha256};
 pub use image_io::{

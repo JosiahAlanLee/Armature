@@ -34,9 +34,9 @@ jobs:
           rustc -vV
           cargo -vV
 
-      - name: Check formatting on Wave 2-4 owned crates
+      - name: Check formatting on Wave 2-5 owned crates
         if: matrix.toolchain == 'stable'
-        run: cargo fmt -p armature-geometry -p armature-render -p armature-surface -p armature-export -p armature-cli -- --check
+        run: cargo fmt -p armature-geometry -p armature-render -p armature-surface -p armature-rig -p armature-export -p armature-cli -- --check
 
       - name: Run workspace unit tests (offline + locked)
         run: cargo test --workspace --locked --offline
@@ -44,9 +44,9 @@ jobs:
       - name: Build release workspace binaries (offline + locked)
         run: cargo build --workspace --release --locked --offline
 
-      - name: Run strict Clippy on Wave 2-4 owned crates
+      - name: Run strict Clippy on Wave 2-5 owned crates
         if: matrix.toolchain == 'stable'
-        run: cargo clippy -p armature-geometry -p armature-render -p armature-surface -p armature-export -p armature-cli --no-deps --all-targets --locked --offline -- -D warnings
+        run: cargo clippy -p armature-geometry -p armature-render -p armature-surface -p armature-rig -p armature-export -p armature-cli --no-deps --all-targets --locked --offline -- -D warnings
 
       - name: Smoke-test CLI build, conditioning, comparison, surface pipeline, and byte determinism
         shell: bash
@@ -70,3 +70,14 @@ jobs:
           ./target/release/armature build helmet out/helmet-textured-a.glb --surface out/h_surf
           ./target/release/armature build helmet out/helmet-textured-b.glb --surface out/h_surf
           cmp out/helmet-textured-a.glb out/helmet-textured-b.glb
+          ./target/release/armature rig helmet_cuirass out/djinn_rig_a
+          ./target/release/armature rig helmet_cuirass out/djinn_rig_b
+          diff -r out/djinn_rig_a out/djinn_rig_b
+          ./target/release/armature validate-rig helmet_cuirass --rig out/djinn_rig_a
+          ./target/release/armature validate-rig helmet_cuirass --rig out/djinn_rig_a --master
+          ./target/release/armature animate helmet_cuirass out/djinn_anim_a.glb --rig out/djinn_rig_a
+          ./target/release/armature animate helmet_cuirass out/djinn_anim_b.glb --rig out/djinn_rig_a
+          cmp out/djinn_anim_a.glb out/djinn_anim_b.glb
+          ./target/release/armature animate deformable_limb out/limb_anim.glb
+          ./target/release/armature pose helmet_cuirass out/djinn_pose --rig out/djinn_rig_a --clip LOOK_LEFT --frame 12 --size 256
+          ./target/release/armature check-motion helmet_cuirass out/djinn_motion --rig out/djinn_rig_a --size 256

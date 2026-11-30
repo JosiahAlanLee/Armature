@@ -5,6 +5,7 @@ members = [
     "crates/armature-export",
     "crates/armature-render",
     "crates/armature-surface",
+    "crates/armature-rig",
     "crates/armature-cli",
 ]
 resolver = "2"

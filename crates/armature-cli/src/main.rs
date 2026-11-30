@@ -1,5 +1,7 @@
 use armature_core::{Limits, Role, Scene};
-use armature_export::TexturedGlbInput;
+use armature_export::{
+    verify_animated_glb_pose_reconstruction, AnimatedGlbInput, TexturedGlbInput,
+};
 use armature_geometry::{
     fixture_names_csv, lookup_fixture,
     socket::{filter_scene_by_role, sockets_manifest_json},
@@ -7,8 +9,13 @@ use armature_geometry::{
 };
 use armature_render::{
     compare::{compare_and_write_six_views, ComparisonConfig, FramingPolicy},
-    encode::render_and_write_conditioning_with_fingerprint,
+    encode::{decode_rgb8_atlas_png, render_and_write_conditioning_with_fingerprint},
     ConditioningOptions, DepthPngRangeMode, FramingConfig, MaterialMaskSelection, RenderLimits,
+};
+use armature_rig::{
+    audit_motion_and_write_bundle, build_deformable_limb_bundle, build_rig_fixture,
+    evaluate_posed_scene, load_rig_bundle, write_pose_bundle, write_rig_bundle, OptionalAtlasInput,
+    PoseBundleOptions, RigLimits, SceneBindings,
 };
 use armature_surface::{
     bake_master_to_game, json::parse_json_bounded, load_bake_bundle, load_candidates_manifest,
@@ -24,7 +31,7 @@ use std::{
 };
 
 const HELP_TEXT: &str = "\
-Armature headless procedural asset & surface compiler (v0.1 / Wave 4)
+Armature headless procedural asset, surface & articulation compiler (v0.1 / Wave 5)
 
 Usage:
   armature validate <fixture> [--master]
@@ -35,11 +42,17 @@ Usage:
   armature unwrap <fixture> <out_dir> [--size <px>] [--padding <px>] [--master] [--max-memory-mib <mib>]
   armature bake <fixture> <out_dir> [--size <px>] [--uv <uv_dir>] [--ray-distance <u>] [--min-normal-cos <f>] [--no-ao] [--max-memory-mib <mib>]
   armature reproject <fixture> <out_dir> --uv <uv_dir> [--bake <bake_dir>] [--candidates <candidates.json> | --procedural | --emit-oracle <dir>] [--max-memory-mib <mib>]
+  armature rig <fixture> <out_dir> [--max-memory-mib <mib>]
+  armature validate-rig <fixture> --rig <rig_dir> [--master] [--max-memory-mib <mib>]
+  armature animate <fixture> <output.glb> [--rig <rig_dir>] [--surface <surface_dir>] [--master] [--surfaces-only] [--max-memory-mib <mib>]
+  armature pose <fixture> <out_dir> --rig <rig_dir> --clip <CLIP> (--frame <n> | --time <sec>) [--surface <surface_dir>] [--size <px>] [--include-shader-proxies] [--max-memory-mib <mib>]
+  armature check-motion <fixture> <out_dir> --rig <rig_dir> [--size <px>] [--max-memory-mib <mib>]
 
 Fixtures (constructed procedurally in memory):
   cuirass         Structural Armored Djinn Cuirass 01 baseline (22 parts)
   helmet          Hollow Armored Djinn helmet + gorget + recessed inlays + visor ShaderProxy
   helmet_cuirass  Combined world-space Cuirass 01 + Helmet + Gorget alignment assembly
+  deformable_limb Synthetic 2-bone weighted cylindrical sleeve for LBS & seam tests (Wave 5)
 
 Condition options:
   --size <px>                   Square viewport size in pixels (default: 1024)
@@ -896,6 +909,541 @@ fn parse_and_run_sockets(tail: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_rig_limits_mib(raw: &str) -> Result<RigLimits, String> {
+    let mib: usize = raw
+        .parse()
+        .map_err(|_| format!("invalid integer MiB value '{raw}' for --max-memory-mib"))?;
+    RigLimits::default().with_max_working_mib(mib)
+}
+
+fn build_validated_rig_scene(fixture_name: &str, master: bool) -> Result<Scene, String> {
+    if fixture_name == "deformable_limb" {
+        let (scene, _, _, _, _) = build_deformable_limb_bundle(RigLimits::default())?;
+        validate_scene_solids(&scene)?;
+        Ok(scene)
+    } else {
+        build_validated_fixture(fixture_name, master)
+    }
+}
+
+fn extract_target_path_and_opts(
+    tail: &[String],
+    usage: &str,
+) -> Result<(String, PathBuf, Vec<String>), String> {
+    if tail.is_empty() {
+        return Err(usage.into());
+    }
+    let fixture = tail[0].clone();
+    let mut out_opt: Option<PathBuf> = None;
+    let mut rest = Vec::new();
+    let mut i = 1usize;
+    if let Some(second) = tail.get(1) {
+        if !second.starts_with("--") {
+            out_opt = Some(PathBuf::from(second));
+            i = 2;
+        }
+    }
+    while i < tail.len() {
+        if tail[i] == "--out" {
+            let v = tail.get(i + 1).ok_or("missing value after --out")?;
+            if out_opt.is_some() {
+                return Err("duplicate output path (positional and --out both supplied)".into());
+            }
+            out_opt = Some(PathBuf::from(v));
+            i += 2;
+        } else {
+            rest.push(tail[i].clone());
+            i += 1;
+        }
+    }
+    let out = out_opt.ok_or_else(|| usage.to_string())?;
+    Ok((fixture, out, rest))
+}
+
+fn parse_and_run_rig(tail: &[String]) -> Result<(), String> {
+    let usage = "usage: armature rig <fixture> <out_dir> [--max-memory-mib <mib>]";
+    let (fixture, out_dir, opts) = extract_target_path_and_opts(tail, usage)?;
+    let mut limits = RigLimits::default();
+    let mut i = 0usize;
+    while i < opts.len() {
+        match opts[i].as_str() {
+            "--max-memory-mib" => {
+                let val = opts
+                    .get(i + 1)
+                    .ok_or("missing value after --max-memory-mib")?;
+                limits = parse_rig_limits_mib(val)?;
+                i += 2;
+            }
+            other => return Err(format!("unknown rig option '{other}'; use --help")),
+        }
+    }
+    let (_scene, spec, vrig, bindings, anims) = build_rig_fixture(&fixture, limits)?;
+    write_rig_bundle(&out_dir, &spec, &vrig, &bindings, &anims, limits)?;
+    println!(
+        "rigged {fixture}: {} joints, {} sockets, {} bound parts, {} clips -> {}",
+        spec.joints.len(),
+        spec.sockets.len(),
+        bindings.parts.len(),
+        anims.clips.len(),
+        out_dir.display()
+    );
+    Ok(())
+}
+
+fn parse_and_run_validate_rig(tail: &[String]) -> Result<(), String> {
+    if tail.is_empty() {
+        return Err("usage: armature validate-rig <fixture> --rig <rig_dir> [--master]".into());
+    }
+    let fixture = &tail[0];
+    let mut rig_dir: Option<PathBuf> = None;
+    let mut master = false;
+    let mut limits = RigLimits::default();
+    let mut i = 1usize;
+    while i < tail.len() {
+        match tail[i].as_str() {
+            "--rig" => {
+                let v = tail.get(i + 1).ok_or("missing value after --rig")?;
+                rig_dir = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--master" => {
+                master = true;
+                i += 1;
+            }
+            "--max-memory-mib" => {
+                let v = tail
+                    .get(i + 1)
+                    .ok_or("missing value after --max-memory-mib")?;
+                limits = parse_rig_limits_mib(v)?;
+                i += 2;
+            }
+            other => return Err(format!("unknown validate-rig option '{other}'; use --help")),
+        }
+    }
+    let rdir = rig_dir.ok_or("validate-rig requires --rig <rig_dir>")?;
+    let (spec, vrig, bindings, anims) = load_rig_bundle(&rdir, limits)?;
+    if spec.fixture_name != *fixture {
+        return Err(format!(
+            "rig fixture '{}' does not match requested fixture '{fixture}'",
+            spec.fixture_name
+        ));
+    }
+    let game_scene = build_validated_rig_scene(fixture, false)?;
+    spec.validate_against_game_scene(&game_scene)?;
+    let target_scene = if master {
+        let m_scene = build_validated_rig_scene(fixture, true)?;
+        bindings.validate_lod_correspondence(&game_scene, &m_scene, &vrig, limits)?;
+        m_scene
+    } else {
+        bindings.validate(&game_scene, &vrig, limits)?;
+        game_scene
+    };
+    let bind_pose = anims.clips[0].sample_at_time(&vrig, 0.0)?;
+    let eval = evaluate_posed_scene(&target_scene, &vrig, &bindings, &bind_pose, limits)?;
+    println!(
+        "validated rig {fixture} ({}): {} joints, {} bound parts, {} clips, edge_drift={:.2e}, socket_drift={:.2e} u",
+        if master { "master" } else { "game" },
+        spec.joints.len(),
+        bindings.parts.len(),
+        anims.clips.len(),
+        eval.max_rel_edge_drift,
+        eval.max_socket_drift_u
+    );
+    Ok(())
+}
+
+struct LoadedSurfacePngs {
+    surface: armature_surface::SurfaceMeshSet,
+    base_color_png: Vec<u8>,
+    normal_png: Vec<u8>,
+    orm_png: Vec<u8>,
+}
+
+fn load_surface_bundle_for_cli(
+    sdir: &Path,
+    fixture: &str,
+    export_scene: &Scene,
+    surf_limits: SurfaceLimits,
+) -> Result<LoadedSurfacePngs, String> {
+    let man_str = fs::read_to_string(sdir.join("surface_manifest.json")).map_err(|e| {
+        format!(
+            "missing or unreadable surface_manifest.json in '{}': {e}",
+            sdir.display()
+        )
+    })?;
+    let man = parse_json_bounded(&man_str)?;
+    if man.req_str("schema")? != SURFACE_SCHEMA_V01 || man.req_str("stage")? != "surface" {
+        return Err(format!(
+            "'{}' is not a completed 'surface' reproject bundle (expected stage='surface')",
+            sdir.display()
+        ));
+    }
+    if man.req_str("fixture")? != fixture {
+        return Err(format!(
+            "surface bundle fixture '{}' does not match requested fixture '{fixture}'",
+            man.req_str("fixture")?
+        ));
+    }
+    let surf = load_surface_mesh_set(sdir, surf_limits)?;
+    surf.validate(export_scene, surf_limits)?;
+    let read_tex = |name: &str| -> Result<Vec<u8>, String> {
+        let p = sdir.join(name);
+        let meta = fs::metadata(&p)
+            .map_err(|e| format!("missing '{name}' in '{}': {e}", sdir.display()))?;
+        if usize::try_from(meta.len()).map_or(true, |n| n > surf_limits.max_output_bytes) {
+            return Err(format!("'{name}' exceeds surface byte budget"));
+        }
+        fs::read(&p).map_err(|e| e.to_string())
+    };
+    Ok(LoadedSurfacePngs {
+        surface: surf,
+        base_color_png: read_tex("base_color.png")?,
+        normal_png: read_tex("normal.png")?,
+        orm_png: read_tex("orm.png")?,
+    })
+}
+
+fn parse_and_run_animate(tail: &[String]) -> Result<(), String> {
+    let usage =
+        "usage: armature animate <fixture> <output.glb> [--rig <rig_dir>] [--surface <surface_dir>] [--master] [--surfaces-only]";
+    let (fixture, out_path, opts) = extract_target_path_and_opts(tail, usage)?;
+    let mut rig_dir: Option<PathBuf> = None;
+    let mut surface_dir: Option<PathBuf> = None;
+    let mut master = false;
+    let mut surfaces_only = false;
+    let mut rig_limits = RigLimits::default();
+    let mut surf_limits = SurfaceLimits::default();
+
+    let mut i = 0usize;
+    while i < opts.len() {
+        match opts[i].as_str() {
+            "--rig" => {
+                let v = opts.get(i + 1).ok_or("missing value after --rig")?;
+                rig_dir = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--surface" => {
+                let v = opts.get(i + 1).ok_or("missing value after --surface")?;
+                surface_dir = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--master" => {
+                master = true;
+                i += 1;
+            }
+            "--surfaces-only" => {
+                surfaces_only = true;
+                i += 1;
+            }
+            "--max-memory-mib" => {
+                let v = opts
+                    .get(i + 1)
+                    .ok_or("missing value after --max-memory-mib")?;
+                rig_limits = parse_rig_limits_mib(v)?;
+                surf_limits = parse_surface_limits_mib(v)?;
+                i += 2;
+            }
+            other => return Err(format!("unknown animate option '{other}'; use --help")),
+        }
+    }
+
+    let (spec, vrig, loaded_bindings, anims) = if let Some(ref rdir) = rig_dir {
+        load_rig_bundle(rdir, rig_limits)?
+    } else if fixture == "deformable_limb" {
+        let (_, s, vr, b, a) = build_deformable_limb_bundle(rig_limits)?;
+        (s, vr, b, a)
+    } else {
+        return Err("animate requires --rig <rig_dir>".into());
+    };
+    if spec.fixture_name != fixture {
+        return Err(format!(
+            "rig fixture '{}' does not match requested fixture '{fixture}'",
+            spec.fixture_name
+        ));
+    }
+
+    let game_scene = build_validated_rig_scene(&fixture, false)?;
+    spec.validate_against_game_scene(&game_scene)?;
+    let base_scene = if master {
+        let m_scene = build_validated_rig_scene(&fixture, true)?;
+        loaded_bindings.validate_lod_correspondence(&game_scene, &m_scene, &vrig, rig_limits)?;
+        m_scene
+    } else {
+        game_scene
+    };
+
+    let (export_scene, export_bindings) = if surfaces_only {
+        let filtered = filter_scene_by_role(&base_scene, Role::Surface, true)?;
+        let filtered_bindings = if fixture == "deformable_limb" {
+            loaded_bindings
+        } else {
+            SceneBindings::from_rigid_scene(&filtered, &vrig)?
+        };
+        (filtered, filtered_bindings)
+    } else if master && fixture != "deformable_limb" {
+        let mb = SceneBindings::from_rigid_scene(&base_scene, &vrig)?;
+        (base_scene, mb)
+    } else {
+        (base_scene, loaded_bindings)
+    };
+
+    let loaded_surf = match surface_dir {
+        Some(ref sdir) => Some(load_surface_bundle_for_cli(
+            sdir,
+            &fixture,
+            &export_scene,
+            surf_limits,
+        )?),
+        None => None,
+    };
+    let tex_input = loaded_surf.as_ref().map(|ls| TexturedGlbInput {
+        surface: &ls.surface,
+        base_color_png: &ls.base_color_png,
+        normal_png: &ls.normal_png,
+        orm_png: &ls.orm_png,
+    });
+
+    let glb_bytes = armature_export::glb_animated(
+        &export_scene,
+        &AnimatedGlbInput {
+            rig: &vrig,
+            bindings: &export_bindings,
+            animations: &anims,
+            textured: tex_input.as_ref(),
+            include_shader_proxies: !surfaces_only,
+        },
+        Limits::default(),
+        surf_limits,
+        rig_limits,
+    )?;
+
+    // Self-verify independent binary GLB pose reconstruction on clip 0 midpoint before writing output!
+    let c0 = &anims.clips[0];
+    let recon_err = verify_animated_glb_pose_reconstruction(
+        &glb_bytes,
+        &export_scene,
+        &vrig,
+        &export_bindings,
+        &anims,
+        &c0.name,
+        c0.duration_sec() * 0.5,
+    )?;
+
+    ensure_parent_dir(&out_path)?;
+    fs::write(&out_path, &glb_bytes).map_err(|e| e.to_string())?;
+    println!(
+        "animated {fixture}: {} joints, {} clips, {} bytes (recon_err={recon_err:.2e} u, textured={}) -> {}",
+        spec.joints.len(),
+        anims.clips.len(),
+        glb_bytes.len(),
+        tex_input.is_some(),
+        out_path.display()
+    );
+    Ok(())
+}
+
+fn parse_and_run_pose(tail: &[String]) -> Result<(), String> {
+    let usage =
+        "usage: armature pose <fixture> <out_dir> --rig <rig_dir> --clip <CLIP> (--frame <n> | --time <sec>) [--surface <surface_dir>] [--size <px>]";
+    let (fixture, out_dir, opts) = extract_target_path_and_opts(tail, usage)?;
+    let mut rig_dir: Option<PathBuf> = None;
+    let mut surface_dir: Option<PathBuf> = None;
+    let mut clip_name: Option<String> = None;
+    let mut frame_opt: Option<u32> = None;
+    let mut time_opt: Option<f32> = None;
+    let mut size = 512u32;
+    let mut include_proxies = false;
+    let mut rig_limits = RigLimits::default();
+    let mut surf_limits = SurfaceLimits::default();
+
+    let mut i = 0usize;
+    while i < opts.len() {
+        match opts[i].as_str() {
+            "--rig" => {
+                let v = opts.get(i + 1).ok_or("missing value after --rig")?;
+                rig_dir = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--surface" => {
+                let v = opts.get(i + 1).ok_or("missing value after --surface")?;
+                surface_dir = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--clip" => {
+                let v = opts.get(i + 1).ok_or("missing value after --clip")?;
+                clip_name = Some(v.clone());
+                i += 2;
+            }
+            "--frame" => {
+                let v = opts.get(i + 1).ok_or("missing value after --frame")?;
+                let f: u32 = v
+                    .parse()
+                    .map_err(|_| format!("invalid integer '{v}' for --frame"))?;
+                frame_opt = Some(f);
+                i += 2;
+            }
+            "--time" => {
+                let v = opts.get(i + 1).ok_or("missing value after --time")?;
+                time_opt = Some(parse_f32_flag("--time", v)?);
+                i += 2;
+            }
+            "--size" | "--res" => {
+                let v = opts.get(i + 1).ok_or("missing value after --size")?;
+                size = parse_positive_u32("--size", v)?;
+                i += 2;
+            }
+            "--include-shader-proxies" => {
+                include_proxies = true;
+                i += 1;
+            }
+            "--max-memory-mib" => {
+                let v = opts
+                    .get(i + 1)
+                    .ok_or("missing value after --max-memory-mib")?;
+                rig_limits = parse_rig_limits_mib(v)?;
+                surf_limits = parse_surface_limits_mib(v)?;
+                i += 2;
+            }
+            other => return Err(format!("unknown pose option '{other}'; use --help")),
+        }
+    }
+
+    if frame_opt.is_some() == time_opt.is_some() {
+        return Err("pose requires exactly one of --frame <n> or --time <sec>".into());
+    }
+    let rdir = rig_dir.ok_or("pose requires --rig <rig_dir>")?;
+    let cname = clip_name.ok_or("pose requires --clip <CLIP>")?;
+
+    let (spec, vrig, bindings, anims) = load_rig_bundle(&rdir, rig_limits)?;
+    if spec.fixture_name != fixture {
+        return Err(format!(
+            "rig fixture '{}' does not match requested fixture '{fixture}'",
+            spec.fixture_name
+        ));
+    }
+    let game_scene = build_validated_rig_scene(&fixture, false)?;
+    spec.validate_against_game_scene(&game_scene)?;
+
+    let clip = anims.find_clip(&cname)?;
+    let sampled = match frame_opt {
+        Some(f) => clip.sample_at_frame(&vrig, f)?,
+        None => clip.sample_at_time(&vrig, time_opt.unwrap())?,
+    };
+
+    let decoded_atlas = if let Some(ref sdir) = surface_dir {
+        let ls = load_surface_bundle_for_cli(sdir, &fixture, &game_scene, surf_limits)?;
+        let sz = ls.surface.atlas_size;
+        let bc = decode_rgb8_atlas_png(&ls.base_color_png, sz, surf_limits.max_working_bytes)?;
+        let nm = decode_rgb8_atlas_png(&ls.normal_png, sz, surf_limits.max_working_bytes)?;
+        let orm = decode_rgb8_atlas_png(&ls.orm_png, sz, surf_limits.max_working_bytes)?;
+        Some((ls.surface, bc, nm, orm))
+    } else {
+        None
+    };
+    let atlas_ref = decoded_atlas
+        .as_ref()
+        .map(|(surf, bc, nm, orm)| OptionalAtlasInput {
+            surface: surf,
+            base_color_srgb: bc,
+            normal_rgb: nm,
+            orm_rgb: orm,
+        });
+
+    let eval = write_pose_bundle(
+        &out_dir,
+        &game_scene,
+        &vrig,
+        &bindings,
+        &sampled,
+        PoseBundleOptions {
+            size,
+            include_proxies,
+            atlas: atlas_ref.as_ref(),
+            limits: rig_limits,
+        },
+    )?;
+    println!(
+        "posed {fixture} ({cname} @ {:.4}s) at {size}x{size}: edge_drift={:.2e}, socket_drift={:.2e} u -> {}",
+        sampled.effective_time_sec,
+        eval.max_rel_edge_drift,
+        eval.max_socket_drift_u,
+        out_dir.display()
+    );
+    Ok(())
+}
+
+fn parse_and_run_check_motion(tail: &[String]) -> Result<(), String> {
+    let usage = "usage: armature check-motion <fixture> <out_dir> --rig <rig_dir> [--size <px>]";
+    let (fixture, out_dir, opts) = extract_target_path_and_opts(tail, usage)?;
+    let mut rig_dir: Option<PathBuf> = None;
+    let mut size = 512u32;
+    let mut limits = RigLimits::default();
+
+    let mut i = 0usize;
+    while i < opts.len() {
+        match opts[i].as_str() {
+            "--rig" => {
+                let v = opts.get(i + 1).ok_or("missing value after --rig")?;
+                rig_dir = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--size" | "--res" => {
+                let v = opts.get(i + 1).ok_or("missing value after --size")?;
+                size = parse_positive_u32("--size", v)?;
+                i += 2;
+            }
+            "--max-memory-mib" => {
+                let v = opts
+                    .get(i + 1)
+                    .ok_or("missing value after --max-memory-mib")?;
+                limits = parse_rig_limits_mib(v)?;
+                i += 2;
+            }
+            other => return Err(format!("unknown check-motion option '{other}'; use --help")),
+        }
+    }
+    let rdir = rig_dir.ok_or("check-motion requires --rig <rig_dir>")?;
+    let (spec, vrig, bindings, anims) = load_rig_bundle(&rdir, limits)?;
+    if spec.fixture_name != fixture {
+        return Err(format!(
+            "rig fixture '{}' does not match requested fixture '{fixture}'",
+            spec.fixture_name
+        ));
+    }
+    let game_scene = build_validated_rig_scene(&fixture, false)?;
+    spec.validate_against_game_scene(&game_scene)?;
+
+    let rep = audit_motion_and_write_bundle(
+        Some(&out_dir),
+        &game_scene,
+        &vrig,
+        &bindings,
+        &anims,
+        size,
+        limits,
+    )?;
+    if rep.intersection_count > 0 {
+        return Err(format!(
+            "motion check failed on '{fixture}': {} unexpected intersections (worst: {:?})",
+            rep.intersection_count, rep.worst_moving
+        ));
+    }
+    if rep.moving_min_distance < 0.25 {
+        return Err(format!(
+            "motion check failed on '{fixture}': moving_min_distance {:.4} u < 0.25 u gate",
+            rep.moving_min_distance
+        ));
+    }
+    println!(
+        "checked motion on {fixture} ({} poses): 0 intersections, moving_min={:.4} u, static_min={:.4} u -> {}",
+        rep.evaluated_pose_count,
+        rep.moving_min_distance,
+        rep.static_min_distance,
+        out_dir.display()
+    );
+    Ok(())
+}
+
 pub(crate) fn run_args(args: &[String]) -> Result<(), String> {
     if args.is_empty() || args == ["--help"] || args == ["-h"] {
         println!("{HELP_TEXT}");
@@ -921,6 +1469,11 @@ pub(crate) fn run_args(args: &[String]) -> Result<(), String> {
         "unwrap" => parse_and_run_unwrap(&args[1..]),
         "bake" => parse_and_run_bake(&args[1..]),
         "reproject" => parse_and_run_reproject(&args[1..]),
+        "rig" => parse_and_run_rig(&args[1..]),
+        "validate-rig" => parse_and_run_validate_rig(&args[1..]),
+        "animate" => parse_and_run_animate(&args[1..]),
+        "pose" => parse_and_run_pose(&args[1..]),
+        "check-motion" => parse_and_run_check_motion(&args[1..]),
         _ => Err("invalid command; use --help".into()),
     }
 }
@@ -1477,6 +2030,193 @@ mod tests {
             "2048",
             "--max-memory-mib",
             "1"
+        ]))
+        .is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave5_cli_rig_validate_animate_pose_check_motion_determinism_and_negative_gates() {
+        let root = env::temp_dir().join(format!("armature_cli_w5_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let rig_a = root.join("djinn_rig_a");
+        let rig_b = root.join("djinn_rig_b");
+        run_args(&svec(&["rig", "helmet_cuirass", rig_a.to_str().unwrap()])).unwrap();
+        run_args(&svec(&[
+            "rig",
+            "helmet_cuirass",
+            "--out",
+            rig_b.to_str().unwrap(),
+        ]))
+        .unwrap();
+        for fname in [
+            "rig_manifest.json",
+            "rig.json",
+            "bindings.json",
+            "animation.json",
+        ] {
+            assert_eq!(
+                fs::read(rig_a.join(fname)).unwrap(),
+                fs::read(rig_b.join(fname)).unwrap()
+            );
+        }
+
+        // Foreign file refusal in rig output directory:
+        let foreign_dir = root.join("foreign");
+        fs::create_dir_all(&foreign_dir).unwrap();
+        fs::write(foreign_dir.join("notes.txt"), b"keep").unwrap();
+        assert!(run_args(&svec(&[
+            "rig",
+            "helmet_cuirass",
+            foreign_dir.to_str().unwrap()
+        ]))
+        .unwrap_err()
+        .contains("refusing to replace"));
+        assert_eq!(fs::read(foreign_dir.join("notes.txt")).unwrap(), b"keep");
+
+        // Validate both game and --master LOD correspondence:
+        run_args(&svec(&[
+            "validate-rig",
+            "helmet_cuirass",
+            "--rig",
+            rig_a.to_str().unwrap(),
+        ]))
+        .unwrap();
+        run_args(&svec(&[
+            "validate-rig",
+            "helmet_cuirass",
+            "--rig",
+            rig_a.to_str().unwrap(),
+            "--master",
+        ]))
+        .unwrap();
+
+        // Untextured animated GLB repeatability:
+        let anim_a = root.join("djinn_anim_a.glb");
+        let anim_b = root.join("djinn_anim_b.glb");
+        run_args(&svec(&[
+            "animate",
+            "helmet_cuirass",
+            anim_a.to_str().unwrap(),
+            "--rig",
+            rig_a.to_str().unwrap(),
+        ]))
+        .unwrap();
+        run_args(&svec(&[
+            "animate",
+            "helmet_cuirass",
+            anim_b.to_str().unwrap(),
+            "--rig",
+            rig_a.to_str().unwrap(),
+        ]))
+        .unwrap();
+        assert_eq!(fs::read(&anim_a).unwrap(), fs::read(&anim_b).unwrap());
+
+        // Textured 256^2 combined surface + animated GLB + posed textured preview:
+        let hc_uv = root.join("hc_uv");
+        let hc_surf = root.join("hc_surf");
+        run_args(&svec(&[
+            "unwrap",
+            "helmet_cuirass",
+            hc_uv.to_str().unwrap(),
+            "--size",
+            "256",
+        ]))
+        .unwrap();
+        run_args(&svec(&[
+            "reproject",
+            "helmet_cuirass",
+            hc_surf.to_str().unwrap(),
+            "--uv",
+            hc_uv.to_str().unwrap(),
+            "--procedural",
+        ]))
+        .unwrap();
+
+        let anim_tex = root.join("djinn_tex_anim.glb");
+        run_args(&svec(&[
+            "animate",
+            "helmet_cuirass",
+            anim_tex.to_str().unwrap(),
+            "--rig",
+            rig_a.to_str().unwrap(),
+            "--surface",
+            hc_surf.to_str().unwrap(),
+        ]))
+        .unwrap();
+        assert!(fs::metadata(&anim_tex).unwrap().len() > fs::metadata(&anim_a).unwrap().len());
+
+        let pose_dir = root.join("pose_look_left");
+        run_args(&svec(&[
+            "pose",
+            "helmet_cuirass",
+            pose_dir.to_str().unwrap(),
+            "--rig",
+            rig_a.to_str().unwrap(),
+            "--clip",
+            "LOOK_LEFT",
+            "--frame",
+            "12",
+            "--surface",
+            hc_surf.to_str().unwrap(),
+            "--size",
+            "128",
+        ]))
+        .unwrap();
+        assert!(pose_dir.join("pose_manifest.json").is_file());
+        assert!(pose_dir.join("front_posed.png").is_file());
+
+        // Check-motion on helmet (fast 256px smoke):
+        let h_rig = root.join("helmet_rig");
+        let h_motion = root.join("helmet_motion");
+        run_args(&svec(&["rig", "helmet", h_rig.to_str().unwrap()])).unwrap();
+        run_args(&svec(&[
+            "check-motion",
+            "helmet",
+            h_motion.to_str().unwrap(),
+            "--rig",
+            h_rig.to_str().unwrap(),
+            "--size",
+            "128",
+        ]))
+        .unwrap();
+        assert!(h_motion.join("motion_manifest.json").is_file());
+        assert!(h_motion.join("motion_contact_sheet.png").is_file());
+
+        // Deformable limb animated GLB:
+        let limb_glb = root.join("limb.glb");
+        run_args(&svec(&[
+            "animate",
+            "deformable_limb",
+            limb_glb.to_str().unwrap(),
+        ]))
+        .unwrap();
+        assert!(limb_glb.is_file());
+
+        // Malformed / mismatched rig negative tests:
+        assert!(run_args(&svec(&[
+            "validate-rig",
+            "cuirass",
+            "--rig",
+            rig_a.to_str().unwrap()
+        ]))
+        .is_err());
+        let bad_rig = root.join("bad_rig");
+        fs::create_dir_all(&bad_rig).unwrap();
+        let tampered = fs::read_to_string(rig_a.join("rig.json"))
+            .unwrap()
+            .replace(r#""parent_index":0"#, r#""parent_index":4"#);
+        fs::write(bad_rig.join("rig.json"), tampered).unwrap();
+        fs::copy(rig_a.join("bindings.json"), bad_rig.join("bindings.json")).unwrap();
+        fs::copy(rig_a.join("animation.json"), bad_rig.join("animation.json")).unwrap();
+        assert!(run_args(&svec(&[
+            "validate-rig",
+            "helmet_cuirass",
+            "--rig",
+            bad_rig.to_str().unwrap()
         ]))
         .is_err());
 
