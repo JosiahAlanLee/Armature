@@ -13,3 +13,4 @@ armature-core = { path = "../armature-core" }
 armature-geometry = { path = "../armature-geometry" }
 armature-export = { path = "../armature-export" }
 armature-render = { path = "../armature-render" }
+armature-surface = { path = "../armature-surface" }

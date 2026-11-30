@@ -1485,6 +1485,27 @@ fn ensure_replaceable_bundle(dir: &Path) -> Result<(), String> {
         return Ok(());
     }
 
+    if names.iter().any(|n| n == "surface_manifest.json") {
+        let json =
+            fs::read_to_string(dir.join("surface_manifest.json")).map_err(|err| err.to_string())?;
+        let schema = json
+            .lines()
+            .nth(1)
+            .and_then(|line| line.trim().strip_prefix("\"schema\": \""))
+            .and_then(|value| value.strip_suffix("\","));
+        if schema != Some("armature.surface.v0.1") {
+            return Err(refuse());
+        }
+        let allowlist = extract_structural_files_array(&json).ok_or_else(refuse)?;
+        if names
+            .iter()
+            .any(|name| name != "surface_manifest.json" && !allowlist.contains(name.as_str()))
+        {
+            return Err(refuse());
+        }
+        return Ok(());
+    }
+
     let (manifest, schemas): (_, &[_]) = if names.iter().any(|n| n == "conditioning_manifest.json")
     {
         (
@@ -1516,6 +1537,37 @@ fn ensure_replaceable_bundle(dir: &Path) -> Result<(), String> {
         return Err(refuse());
     }
     Ok(())
+}
+
+fn extract_structural_files_array(json: &str) -> Option<BTreeSet<&str>> {
+    let marker = "\"files\": [";
+    let start = json.find(marker)? + marker.len();
+    let rest = &json[start..];
+    let end = rest.find(']')?;
+    let body = &rest[..end];
+    let mut files = BTreeSet::new();
+    for raw in body.split(',') {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let name = trimmed.strip_prefix('"')?.strip_suffix('"')?;
+        let valid_chars = !name.is_empty()
+            && name.len() <= 128
+            && !name.contains("..")
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.');
+        let valid_ext = name.ends_with(".png")
+            || name.ends_with(".f32")
+            || name.ends_with(".bin")
+            || name.ends_with(".json");
+        if !valid_chars || !valid_ext {
+            return None;
+        }
+        files.insert(name);
+    }
+    Some(files)
 }
 
 struct StagedOutput {
@@ -1577,15 +1629,45 @@ pub fn publish_staged_dir<T>(
     // Creating the same sibling directory exclusively serializes writers to this destination.
     let staging_path = parent.join(format!(".armature_stage_{leaf}"));
     fs::create_dir(&staging_path).map_err(|err| {
-        format!(
-            "failed to reserve staging directory '{}': {err}",
-            staging_path.display()
-        )
+        if err.kind() == std::io::ErrorKind::AlreadyExists {
+            let pid_note = fs::read_to_string(staging_path.join("owner.pid"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(|pid| format!(" (recorded owner PID: {pid})"))
+                .unwrap_or_default();
+            let prev = staging_path.join("previous");
+            if prev.exists() {
+                format!(
+                    "failed to reserve staging directory '{}'{pid_note}: {err}; preserved previous output exists at '{}' — verify no Armature process is active, move '{}' back to '{}', then remove stale '{}'",
+                    staging_path.display(),
+                    prev.display(),
+                    prev.display(),
+                    out_dir.display(),
+                    staging_path.display()
+                )
+            } else {
+                format!(
+                    "failed to reserve staging directory '{}'{pid_note}: {err}; if a prior run was killed mid-stage (e.g. SIGKILL), verify no Armature process is active and remove stale directory '{}'",
+                    staging_path.display(),
+                    staging_path.display()
+                )
+            }
+        } else {
+            format!(
+                "failed to reserve staging directory '{}': {err}",
+                staging_path.display()
+            )
+        }
     })?;
     let mut staging = StagedOutput {
         path: staging_path,
         keep: false,
     };
+    let _ = fs::write(
+        staging.path.join("owner.pid"),
+        format!("{}\n", std::process::id()),
+    );
     let stage_dir = staging.path.join("new");
     let backup_dir = staging.path.join("previous");
     fs::create_dir(&stage_dir).map_err(|err| err.to_string())?;
@@ -1836,6 +1918,20 @@ mod tests {
         assert_eq!(fs::read(sentinel).unwrap(), b"keep me");
         assert!(!out.join("result.txt").exists());
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+
+        // Killed-run stale staging directory yields actionable recovery naming exact directory & PID:
+        let stale_out = root.join("killed_bundle");
+        let stale_stage = root.join(".armature_stage_killed_bundle");
+        fs::create_dir(&stale_stage).unwrap();
+        fs::write(stale_stage.join("owner.pid"), b"999999\n").unwrap();
+        let stale_err = publish_staged_dir(&stale_out, |_| Ok(())).unwrap_err();
+        assert!(
+            stale_err.contains(".armature_stage_killed_bundle"),
+            "{stale_err}"
+        );
+        assert!(stale_err.contains("999999"), "{stale_err}");
+        assert!(stale_err.contains("remove stale directory"), "{stale_err}");
+
         fs::remove_dir_all(root).unwrap();
     }
     use crate::RenderOptions;

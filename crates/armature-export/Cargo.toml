@@ -6,3 +6,8 @@ rust-version.workspace = true
 
 [dependencies]
 armature-core = { path = "../armature-core" }
+armature-surface = { path = "../armature-surface" }
+
+[dev-dependencies]
+armature-geometry = { path = "../armature-geometry" }
+armature-render = { path = "../armature-render" }
