@@ -8,7 +8,7 @@
 
 ## Current / Next
 - **Wave 4 — Surface pipeline:** [implementation assignment](wave4-surface-brief.md) and [implementation report](surface-wave4.md). Explicit `armature.surface.v0.1` normal/tangent/UV contract, UV charts and deterministic 2K packing, BVH master-to-game baking, `PPM P6` diffusion reprojection with `material_tile` fallback and seam repair, textured GLB 2.0 export, and stale-stage PID recovery diagnostics.
-- Wave 5 — Articulation: named joint transforms, rigid and weighted skin, clips, clearance and collision checks.
+- **Wave 5 — Articulation:** [implementation brief](wave5-articulation-brief.md). Versioned rig/clip contract, rigid armor and shader-proxy attachments, weighted skinning, pose evaluation and clearance checks, animated GLB export and upper-body Djinn fixture.
 - Wave 6 — Usability and distribution: scripting, optional GUI, prebuilt offline binaries and broader portability.
 
 Maintenance can proceed separately: external GLB import/comparison, cross-platform CI runner verification. No library adoption without a reproducible test, license review and memory/performance measurements. No Blender runtime dependency. Do not change Null Run or Leviathan from this repo.

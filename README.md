@@ -27,6 +27,7 @@ Fixtures are constructed procedurally in memory (arbitrary GLB import is not yet
 - [Renderer Wave 2 pipeline & acceptance report](docs/renderer-wave2.md)
 - [Wave 3 geometry implementation brief](docs/wave3-geometry-brief.md) & [Wave 3 report](docs/geometry-wave3.md)
 - [Wave 4 surface implementation brief](docs/wave4-surface-brief.md) & [Wave 4 report](docs/surface-wave4.md)
+- [Wave 5 articulation implementation brief](docs/wave5-articulation-brief.md) (planned)
 - [Roadmap](docs/roadmap.md)
 
 No license selected yet; repository owner to decide.
