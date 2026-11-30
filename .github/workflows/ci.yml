@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-14, windows-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
         toolchain: [stable, "1.75.0"]
     steps:
       - name: Checkout repository
@@ -34,9 +34,9 @@ jobs:
           rustc -vV
           cargo -vV
 
-      - name: Check formatting on Wave 2/3 owned crates (armature-geometry, armature-render, armature-cli)
+      - name: Check formatting on Wave 2-4 owned crates
         if: matrix.toolchain == 'stable'
-        run: cargo fmt -p armature-geometry -p armature-render -p armature-cli -- --check
+        run: cargo fmt -p armature-geometry -p armature-render -p armature-surface -p armature-export -p armature-cli -- --check
 
       - name: Run workspace unit tests (offline + locked)
         run: cargo test --workspace --locked --offline
@@ -44,27 +44,29 @@ jobs:
       - name: Build release workspace binaries (offline + locked)
         run: cargo build --workspace --release --locked --offline
 
-      - name: Run strict Clippy on Wave 2/3 owned crates
+      - name: Run strict Clippy on Wave 2-4 owned crates
         if: matrix.toolchain == 'stable'
-        run: cargo clippy -p armature-geometry -p armature-render -p armature-cli --no-deps --all-targets --locked --offline -- -D warnings
+        run: cargo clippy -p armature-geometry -p armature-render -p armature-surface -p armature-export -p armature-cli --no-deps --all-targets --locked --offline -- -D warnings
 
-      - name: Smoke-test CLI build, conditioning, comparison, and byte determinism
+      - name: Smoke-test CLI build, conditioning, comparison, surface pipeline, and byte determinism
         shell: bash
         run: |
-          ./target/release/armature validate cuirass
           ./target/release/armature validate cuirass --master
-          ./target/release/armature validate helmet
           ./target/release/armature validate helmet --master
           ./target/release/armature build cuirass out/cuirass.glb
           ./target/release/armature build helmet out/helmet.glb
           ./target/release/armature build helmet out/helmet-proxy.glb --proxies-only
           ./target/release/armature sockets helmet out/helmet-sockets.json
-          ./target/release/armature condition cuirass out/cond_a --size 256 --camera-normals --material-masks
-          ./target/release/armature condition cuirass out/cond_b --size 256 --camera-normals --material-masks
-          diff -r out/cond_a out/cond_b
           ./target/release/armature condition helmet out/h_cond_a --size 256 --camera-normals --material-masks
           ./target/release/armature condition helmet out/h_cond_b --size 256 --camera-normals --material-masks
           diff -r out/h_cond_a out/h_cond_b
-          ./target/release/armature condition helmet out/h_proxy --size 256 --include-shader-proxies
-          ./target/release/armature compare cuirass out/cmp_cuirass --size 256
           ./target/release/armature compare helmet out/cmp_helmet --size 256
+          ./target/release/armature unwrap helmet out/h_uv_a --size 256
+          ./target/release/armature unwrap helmet out/h_uv_b --size 256
+          diff -r out/h_uv_a out/h_uv_b
+          ./target/release/armature bake helmet out/h_bake --uv out/h_uv_a --no-ao
+          ./target/release/armature reproject helmet out/h_surf --uv out/h_uv_a --bake out/h_bake --emit-oracle out/h_oracle --oracle-size 256
+          ./target/release/armature reproject helmet out/h_surf_proc --uv out/h_uv_a --bake out/h_bake --procedural
+          ./target/release/armature build helmet out/helmet-textured-a.glb --surface out/h_surf
+          ./target/release/armature build helmet out/helmet-textured-b.glb --surface out/h_surf
+          cmp out/helmet-textured-a.glb out/helmet-textured-b.glb

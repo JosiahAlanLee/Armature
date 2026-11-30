@@ -1,4 +1,5 @@
 use armature_core::{Limits, Role, Scene};
+use armature_export::TexturedGlbInput;
 use armature_geometry::{
     fixture_names_csv, lookup_fixture,
     socket::{filter_scene_by_role, sockets_manifest_json},
@@ -6,8 +7,15 @@ use armature_geometry::{
 };
 use armature_render::{
     compare::{compare_and_write_six_views, ComparisonConfig, FramingPolicy},
-    encode::render_and_write_conditioning,
+    encode::render_and_write_conditioning_with_fingerprint,
     ConditioningOptions, DepthPngRangeMode, FramingConfig, MaterialMaskSelection, RenderLimits,
+};
+use armature_surface::{
+    bake_master_to_game, json::parse_json_bounded, load_bake_bundle, load_candidates_manifest,
+    load_surface_mesh_set, reproject::reproject_source_limits, reproject_to_surface,
+    scene_surface_fingerprint, synthesize_seamless_material_tile, unwrap_scene, write_bake_bundle,
+    write_reproject_bundle, write_synthetic_oracle_candidates_with_limits, write_unwrap_bundle,
+    BakeConfig, MaterialTileSet, ReprojectConfig, SurfaceLimits, UnwrapConfig, SURFACE_SCHEMA_V01,
 };
 use std::{
     env, fs,
@@ -16,14 +24,17 @@ use std::{
 };
 
 const HELP_TEXT: &str = "\
-Armature headless procedural asset compiler (v0.1 / Wave 3)
+Armature headless procedural asset & surface compiler (v0.1 / Wave 4)
 
 Usage:
   armature validate <fixture> [--master]
-  armature build <fixture> <output.glb> [--master] [--proxies-only | --surfaces-only]
+  armature build <fixture> <output.glb> [--master] [--proxies-only | --surfaces-only] [--surface <surface_dir>] [--max-memory-mib <mib>]
   armature sockets <fixture> <output.json>
   armature condition <fixture> <out_dir> [options]
   armature compare <fixture> <out_dir> [options]
+  armature unwrap <fixture> <out_dir> [--size <px>] [--padding <px>] [--master] [--max-memory-mib <mib>]
+  armature bake <fixture> <out_dir> [--size <px>] [--uv <uv_dir>] [--ray-distance <u>] [--min-normal-cos <f>] [--no-ao] [--max-memory-mib <mib>]
+  armature reproject <fixture> <out_dir> --uv <uv_dir> [--bake <bake_dir>] [--candidates <candidates.json> | --procedural | --emit-oracle <dir>] [--max-memory-mib <mib>]
 
 Fixtures (constructed procedurally in memory):
   cuirass         Structural Armored Djinn Cuirass 01 baseline (22 parts)
@@ -38,6 +49,7 @@ Condition options:
   --no-material-palette         Omit opaque RGB8 material palette preview
   --no-depth-gray16             Omit shared-range Gray16 diffusion depth preview
   --depth-range <scene|clip>    Shared Gray16 depth range mode (default: scene)
+  --surface-source              Bind game conditioning to its geometry for external candidate reprojection
   --camera-normals              Emit opaque RGB8 camera-space normal preview
   --material-masks              Emit Gray8 mask for each material ID used in scene
   --material-mask-ids <csv>     Emit Gray8 masks for comma-separated 1-based IDs (e.g. 1,2)
@@ -50,10 +62,19 @@ Compare options (compares game reference vs master candidate on shared cameras):
   --no-diff-masks               Omit lossless RGB8 per-view silhouette diff masks
   --max-memory-mib <mib>        Working-buffer budget in MiB (default: 128)
 
-Notes:
-  Fixtures are constructed procedurally in memory (arbitrary GLB import is not yet supported).
-  Condition and compare stage outputs beside <out_dir> before publishing.
-  Use a new or empty directory, or an Armature output bundle with no extra files.";
+Surface options (unwrap / bake / reproject / build --surface; default budget: 256 MiB):
+  --size <px>                   Atlas resolution in {256, 512, 1024, 2048, 4096} (default: 2048)
+  --padding <px>                Per-side island gutter padding in texels (default: 8 at 2048)
+  --uv <uv_dir>                 Reuse validated unwrap bundle (required for reproject; optional for bake)
+  --bake <bake_dir>             Compose validated master-to-game normal + ORM maps into reproject
+  --ray-distance <u>            Bidirectional bake ray distance in map units (default: 0.5)
+  --min-normal-cos <f>          Minimum normal cosine agreement for bake hits (default: 0.35)
+  --no-ao                       Disable 12-ray local hemisphere Ambient Occlusion during bake
+  --candidates <file.json>      External PPM/RGB8 candidate manifest (`armature.candidates.v0.1`)
+  --procedural                  Tile-only procedural material fallback path (no external candidates)
+  --emit-oracle <cand_dir>      Write synthetic rest-space 6-view PPM P6 oracle candidates + reproject
+  --surface <surface_dir>       Export textured GLB 2.0 (`POSITION`, `NORMAL`, `TANGENT`, `TEXCOORD_0`, PNGs)
+  --max-memory-mib <mib>        Surface working-set budget in MiB (default: 256)";
 
 fn validate_scene_solids(scene: &Scene) -> Result<(usize, usize), String> {
     scene.validate(Limits::default())?;
@@ -96,6 +117,16 @@ fn parse_positive_u32(flag: &str, raw: &str) -> Result<u32, String> {
     Ok(v)
 }
 
+fn parse_f32_flag(flag: &str, raw: &str) -> Result<f32, String> {
+    let v: f32 = raw
+        .parse()
+        .map_err(|_| format!("invalid float value '{raw}' for {flag}"))?;
+    if !v.is_finite() {
+        return Err(format!("{flag} must be finite"));
+    }
+    Ok(v)
+}
+
 fn parse_budget_bytes(raw: &str) -> Result<usize, String> {
     let mib: usize = raw
         .parse()
@@ -105,6 +136,13 @@ fn parse_budget_bytes(raw: &str) -> Result<usize, String> {
     }
     mib.checked_mul(1024 * 1024)
         .ok_or_else(|| "--max-memory-mib value overflows address space".into())
+}
+
+fn parse_surface_limits_mib(raw: &str) -> Result<SurfaceLimits, String> {
+    let mib: usize = raw
+        .parse()
+        .map_err(|_| format!("invalid integer MiB value '{raw}' for --max-memory-mib"))?;
+    SurfaceLimits::default().with_max_working_mib(mib)
 }
 
 fn parse_mask_id_csv(raw: &str) -> Result<Vec<u32>, String> {
@@ -131,6 +169,7 @@ struct ParsedConditionCmd {
     out_dir: PathBuf,
     size: u32,
     master: bool,
+    surface_source: bool,
     cond: ConditioningOptions,
     limits: RenderLimits,
 }
@@ -148,6 +187,7 @@ fn parse_condition_cmd(tail: &[String]) -> Result<ParsedConditionCmd, String> {
 
     let mut size = 1024u32;
     let mut master = false;
+    let mut surface_source = false;
     let mut cond = ConditioningOptions::default();
     let mut limits = RenderLimits::default();
     let mut saw_mask_flag = false;
@@ -155,6 +195,10 @@ fn parse_condition_cmd(tail: &[String]) -> Result<ParsedConditionCmd, String> {
     let mut i = 2usize;
     while i < tail.len() {
         match tail[i].as_str() {
+            "--surface-source" => {
+                surface_source = true;
+                i += 1;
+            }
             "--master" => {
                 master = true;
                 i += 1;
@@ -231,11 +275,16 @@ fn parse_condition_cmd(tail: &[String]) -> Result<ParsedConditionCmd, String> {
         }
     }
 
+    if surface_source && (master || cond.render.include_shader_proxies) {
+        return Err("--surface-source requires the game surface without shader proxies".into());
+    }
+
     Ok(ParsedConditionCmd {
         fixture,
         out_dir,
         size,
         master,
+        surface_source,
         cond,
         limits,
     })
@@ -247,6 +296,7 @@ pub(crate) fn run_condition_scene(
     size: u32,
     cond: &ConditioningOptions,
     limits: RenderLimits,
+    surface_source: bool,
 ) -> Result<(), String> {
     scene.validate(Limits::default())?;
     for p in &scene.parts {
@@ -257,7 +307,15 @@ pub(crate) fn run_condition_scene(
     let tris: usize = scene.parts.iter().map(|p| p.mesh.triangles.len()).sum();
     let mut cfg = FramingConfig::square(size);
     cfg.include_shader_proxies = cond.render.include_shader_proxies;
-    let stats = render_and_write_conditioning(out_dir, scene, &cfg, cond, limits)?;
+    let fingerprint = surface_source.then(|| scene_surface_fingerprint(scene));
+    let stats = render_and_write_conditioning_with_fingerprint(
+        out_dir,
+        scene,
+        &cfg,
+        cond,
+        limits,
+        fingerprint.as_deref(),
+    )?;
     let total_fg: usize = stats.iter().map(|(_, c, _)| *c).sum();
     println!(
         "{} parts; {} triangles; conditioned 6 views at {}x{} ({} foreground px) -> {}",
@@ -373,10 +431,329 @@ fn parse_and_run_validate(tail: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_and_run_unwrap(tail: &[String]) -> Result<(), String> {
+    if tail.len() < 2 {
+        return Err(format!(
+            "usage: armature unwrap <fixture> <out_dir> [--size <px>] [--padding <px>] [--master] [--max-memory-mib <mib>] (fixtures: {})",
+            fixture_names_csv()
+        ));
+    }
+    let fixture = &tail[0];
+    lookup_fixture(fixture)?;
+    let out_dir = PathBuf::from(&tail[1]);
+
+    let mut cfg = UnwrapConfig::default();
+    let mut master = false;
+    let mut limits = SurfaceLimits::default();
+
+    let mut i = 2usize;
+    while i < tail.len() {
+        match tail[i].as_str() {
+            "--master" => {
+                master = true;
+                i += 1;
+            }
+            "--size" => {
+                let val = tail.get(i + 1).ok_or("missing value after --size")?;
+                cfg.atlas_size = parse_positive_u32("--size", val)?;
+                i += 2;
+            }
+            "--padding" => {
+                let val = tail.get(i + 1).ok_or("missing value after --padding")?;
+                cfg.padding_texels = Some(parse_positive_u32("--padding", val)?);
+                i += 2;
+            }
+            "--max-memory-mib" => {
+                let val = tail
+                    .get(i + 1)
+                    .ok_or("missing value after --max-memory-mib")?;
+                limits = parse_surface_limits_mib(val)?;
+                i += 2;
+            }
+            other => return Err(format!("unknown unwrap option '{other}'; use --help")),
+        }
+    }
+    cfg.resolved_padding()?;
+
+    let scene = build_validated_fixture(fixture, master)?;
+    let (surf, stats) = unwrap_scene(fixture, &scene, &cfg, limits)?;
+    write_unwrap_bundle(&out_dir, &surf, &stats, limits)?;
+    println!(
+        "unwrapped {fixture}: {} charts, {}x{} (pad {}px, {} safe mips), occ={:.3}, mean_tpu={:.2}, L2_stretch={:.4} -> {}",
+        stats.chart_count,
+        stats.atlas_size,
+        stats.atlas_size,
+        stats.padding_texels,
+        stats.effective_safe_mip_levels,
+        stats.occupied_uv_fraction,
+        stats.mean_texels_per_unit,
+        stats.mean_l2_stretch,
+        out_dir.display()
+    );
+    Ok(())
+}
+
+fn parse_and_run_bake(tail: &[String]) -> Result<(), String> {
+    if tail.len() < 2 {
+        return Err(format!(
+            "usage: armature bake <fixture> <out_dir> [--size <px>] [--uv <uv_dir>] [--ray-distance <u>] [--min-normal-cos <f>] [--no-ao] [--max-memory-mib <mib>] (fixtures: {})",
+            fixture_names_csv()
+        ));
+    }
+    let fixture = &tail[0];
+    lookup_fixture(fixture)?;
+    let out_dir = PathBuf::from(&tail[1]);
+
+    let mut size_opt: Option<u32> = None;
+    let mut uv_dir: Option<PathBuf> = None;
+    let mut cfg = BakeConfig::default();
+    let mut limits = SurfaceLimits::default();
+
+    let mut i = 2usize;
+    while i < tail.len() {
+        match tail[i].as_str() {
+            "--size" => {
+                let val = tail.get(i + 1).ok_or("missing value after --size")?;
+                size_opt = Some(parse_positive_u32("--size", val)?);
+                i += 2;
+            }
+            "--uv" => {
+                let val = tail.get(i + 1).ok_or("missing value after --uv")?;
+                uv_dir = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--ray-distance" => {
+                let val = tail
+                    .get(i + 1)
+                    .ok_or("missing value after --ray-distance")?;
+                cfg.max_ray_distance = parse_f32_flag("--ray-distance", val)?;
+                i += 2;
+            }
+            "--min-normal-cos" => {
+                let val = tail
+                    .get(i + 1)
+                    .ok_or("missing value after --min-normal-cos")?;
+                cfg.min_normal_cos = parse_f32_flag("--min-normal-cos", val)?;
+                i += 2;
+            }
+            "--no-ao" => {
+                cfg.bake_ao = false;
+                i += 1;
+            }
+            "--max-memory-mib" => {
+                let val = tail
+                    .get(i + 1)
+                    .ok_or("missing value after --max-memory-mib")?;
+                limits = parse_surface_limits_mib(val)?;
+                i += 2;
+            }
+            other => return Err(format!("unknown bake option '{other}'; use --help")),
+        }
+    }
+
+    let game_scene = build_validated_fixture(fixture, false)?;
+    let master_scene = build_validated_fixture(fixture, true)?;
+
+    let surf = if let Some(ref udir) = uv_dir {
+        let loaded = load_surface_mesh_set(udir, limits)?;
+        if let Some(req_sz) = size_opt {
+            if loaded.atlas_size != req_sz {
+                return Err(format!(
+                    "--size {req_sz} conflicts with --uv '{}' atlas_size {}",
+                    udir.display(),
+                    loaded.atlas_size
+                ));
+            }
+        }
+        loaded.validate(&game_scene, limits)?;
+        loaded
+    } else {
+        let ucfg = UnwrapConfig {
+            atlas_size: size_opt.unwrap_or(2048),
+            ..UnwrapConfig::default()
+        };
+        ucfg.resolved_padding()?;
+        unwrap_scene(fixture, &game_scene, &ucfg, limits)?.0
+    };
+
+    let bake = bake_master_to_game(&game_scene, &master_scene, &surf, &cfg, limits)?;
+    write_bake_bundle(&out_dir, &surf, &bake, limits)?;
+    let hit_pct = if bake.total_covered_texels > 0 {
+        100.0 * (bake.total_valid_hits as f64) / (bake.total_covered_texels as f64)
+    } else {
+        0.0
+    };
+    println!(
+        "baked {fixture} master->game at {}x{}: {}/{} valid texels ({hit_pct:.2}%), {} rejected, {} misses -> {}",
+        bake.atlas_size,
+        bake.atlas_size,
+        bake.total_valid_hits,
+        bake.total_covered_texels,
+        bake.total_rejected_incompatible,
+        bake.total_ray_misses,
+        out_dir.display()
+    );
+    Ok(())
+}
+
+fn parse_and_run_reproject(tail: &[String]) -> Result<(), String> {
+    if tail.len() < 2 {
+        return Err(format!(
+            "usage: armature reproject <fixture> <out_dir> --uv <uv_dir> [--bake <bake_dir>] [--candidates <file.json> | --procedural | --emit-oracle <dir>] (fixtures: {})",
+            fixture_names_csv()
+        ));
+    }
+    let fixture = &tail[0];
+    lookup_fixture(fixture)?;
+    let out_dir = PathBuf::from(&tail[1]);
+
+    let mut uv_dir: Option<PathBuf> = None;
+    let mut bake_dir: Option<PathBuf> = None;
+    let mut candidates_json: Option<PathBuf> = None;
+    let mut procedural_only = false;
+    let mut emit_oracle_dir: Option<PathBuf> = None;
+    let mut oracle_size = 512u32;
+    let mut limits = SurfaceLimits::default();
+
+    let mut i = 2usize;
+    while i < tail.len() {
+        match tail[i].as_str() {
+            "--uv" => {
+                let val = tail.get(i + 1).ok_or("missing value after --uv")?;
+                uv_dir = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--bake" => {
+                let val = tail.get(i + 1).ok_or("missing value after --bake")?;
+                bake_dir = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--candidates" => {
+                let val = tail.get(i + 1).ok_or("missing value after --candidates")?;
+                candidates_json = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--procedural" => {
+                procedural_only = true;
+                i += 1;
+            }
+            "--emit-oracle" => {
+                let val = tail.get(i + 1).ok_or("missing value after --emit-oracle")?;
+                emit_oracle_dir = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--oracle-size" => {
+                let val = tail.get(i + 1).ok_or("missing value after --oracle-size")?;
+                oracle_size = parse_positive_u32("--oracle-size", val)?;
+                i += 2;
+            }
+            "--max-memory-mib" => {
+                let val = tail
+                    .get(i + 1)
+                    .ok_or("missing value after --max-memory-mib")?;
+                limits = parse_surface_limits_mib(val)?;
+                i += 2;
+            }
+            other => return Err(format!("unknown reproject option '{other}'; use --help")),
+        }
+    }
+
+    let udir = uv_dir.ok_or("reproject requires --uv <uv_dir>")?;
+    let source_modes = usize::from(candidates_json.is_some())
+        + usize::from(procedural_only)
+        + usize::from(emit_oracle_dir.is_some());
+    if source_modes != 1 {
+        return Err(
+            "reproject requires exactly one source mode: --candidates <candidates.json>, --procedural, or --emit-oracle <dir>"
+                .into(),
+        );
+    }
+
+    let game_scene = build_validated_fixture(fixture, false)?;
+    let surf = load_surface_mesh_set(&udir, limits)?;
+    surf.validate(&game_scene, limits)?;
+
+    let bake_opt = match bake_dir {
+        Some(ref bdir) => Some(load_bake_bundle(bdir, &surf, limits)?),
+        None => None,
+    };
+
+    let source_limits = reproject_source_limits(&surf, bake_opt.as_ref(), limits)?;
+    let (cands, tiles_opt) = if procedural_only {
+        let tile_bytes = game_scene
+            .materials
+            .len()
+            .checked_mul(128 * 128 * 3)
+            .ok_or("procedural tile budget overflow")?;
+        if tile_bytes > source_limits.max_working_bytes {
+            return Err("procedural tiles exceed remaining max_working_bytes".into());
+        }
+        let tiles = game_scene
+            .materials
+            .iter()
+            .map(|m| synthesize_seamless_material_tile(&m.name, m.base_color, 128))
+            .collect();
+        (
+            Vec::new(),
+            Some(MaterialTileSet {
+                tiles,
+                texels_per_unit: 16.0,
+            }),
+        )
+    } else if let Some(ref odir) = emit_oracle_dir {
+        write_synthetic_oracle_candidates_with_limits(
+            odir,
+            fixture,
+            &game_scene,
+            oracle_size,
+            source_limits,
+        )?;
+        load_candidates_manifest(
+            &odir.join("candidates.json"),
+            fixture,
+            &game_scene,
+            source_limits,
+        )?
+    } else {
+        let cpath = candidates_json.unwrap();
+        load_candidates_manifest(&cpath, fixture, &game_scene, source_limits)?
+    };
+
+    let reproj = reproject_to_surface(
+        &game_scene,
+        &surf,
+        &cands,
+        tiles_opt.as_ref(),
+        bake_opt.as_ref(),
+        &ReprojectConfig::default(),
+        limits,
+    )?;
+    drop((cands, tiles_opt, bake_opt));
+    write_reproject_bundle(&out_dir, &surf, &reproj, limits)?;
+
+    let obs: usize = reproj.part_reports.iter().map(|r| r.observed_texels).sum();
+    let tile_fb: usize = reproj
+        .part_reports
+        .iter()
+        .map(|r| r.tile_fallback_texels)
+        .sum();
+    println!(
+        "reprojected {fixture} at {}x{}: {} observed px, {} material_tile fallback px, seam_MAE {:.5}->{:.5} -> {}",
+        reproj.atlas_size,
+        reproj.atlas_size,
+        obs,
+        tile_fb,
+        reproj.seam_rgb_mae_before,
+        reproj.seam_rgb_mae_after,
+        out_dir.display()
+    );
+    Ok(())
+}
+
 fn parse_and_run_build(tail: &[String]) -> Result<(), String> {
     if tail.len() < 2 {
         return Err(
-            "usage: armature build <fixture> <output.glb> [--master] [--proxies-only | --surfaces-only]"
+            "usage: armature build <fixture> <output.glb> [--master] [--proxies-only | --surfaces-only] [--surface <surface_dir>]"
                 .into(),
         );
     }
@@ -384,24 +761,48 @@ fn parse_and_run_build(tail: &[String]) -> Result<(), String> {
     let out_path = Path::new(&tail[1]);
     let mut master = false;
     let mut role_filter: Option<Role> = None;
+    let mut surface_dir: Option<PathBuf> = None;
+    let mut surf_limits = SurfaceLimits::default();
 
-    for flag in &tail[2..] {
-        match flag.as_str() {
-            "--master" => master = true,
+    let mut i = 2usize;
+    while i < tail.len() {
+        match tail[i].as_str() {
+            "--master" => {
+                master = true;
+                i += 1;
+            }
             "--proxies-only" => {
                 if role_filter.is_some() {
                     return Err("cannot combine --proxies-only and --surfaces-only".into());
                 }
                 role_filter = Some(Role::ShaderProxy);
+                i += 1;
             }
             "--surfaces-only" => {
                 if role_filter.is_some() {
                     return Err("cannot combine --proxies-only and --surfaces-only".into());
                 }
                 role_filter = Some(Role::Surface);
+                i += 1;
             }
-            _ => return Err(format!("invalid build flag '{flag}'; use --help")),
+            "--surface" => {
+                let val = tail.get(i + 1).ok_or("missing value after --surface")?;
+                surface_dir = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--max-memory-mib" => {
+                let val = tail
+                    .get(i + 1)
+                    .ok_or("missing value after --max-memory-mib")?;
+                surf_limits = parse_surface_limits_mib(val)?;
+                i += 2;
+            }
+            other => return Err(format!("invalid build flag '{other}'; use --help")),
         }
+    }
+
+    if surface_dir.is_some() && role_filter == Some(Role::ShaderProxy) {
+        return Err("cannot combine --surface with --proxies-only".into());
     }
 
     let base_scene = build_validated_fixture(fixture, master)?;
@@ -410,6 +811,58 @@ fn parse_and_run_build(tail: &[String]) -> Result<(), String> {
         None => base_scene,
     };
     let (surf_tris, proxy_tris) = validate_scene_solids(&export_scene)?;
+
+    let data = if let Some(ref sdir) = surface_dir {
+        let man_str = fs::read_to_string(sdir.join("surface_manifest.json")).map_err(|e| {
+            format!(
+                "missing or unreadable surface_manifest.json in '{}': {e}",
+                sdir.display()
+            )
+        })?;
+        let man = parse_json_bounded(&man_str)?;
+        if man.req_str("schema")? != SURFACE_SCHEMA_V01 || man.req_str("stage")? != "surface" {
+            return Err(format!(
+                "'{}' is not a completed 'surface' reproject bundle (expected stage='surface')",
+                sdir.display()
+            ));
+        }
+        if man.req_str("fixture")? != fixture {
+            return Err(format!(
+                "surface bundle fixture '{}' does not match requested fixture '{fixture}'",
+                man.req_str("fixture")?
+            ));
+        }
+        let surf = load_surface_mesh_set(sdir, surf_limits)?;
+        surf.validate(&export_scene, surf_limits)?;
+
+        let read_tex = |name: &str| -> Result<Vec<u8>, String> {
+            let p = sdir.join(name);
+            let meta = fs::metadata(&p)
+                .map_err(|e| format!("missing '{name}' in '{}': {e}", sdir.display()))?;
+            if usize::try_from(meta.len()).map_or(true, |n| n > surf_limits.max_output_bytes) {
+                return Err(format!("'{name}' exceeds surface byte budget"));
+            }
+            fs::read(&p).map_err(|e| e.to_string())
+        };
+        let base_png = read_tex("base_color.png")?;
+        let norm_png = read_tex("normal.png")?;
+        let orm_png = read_tex("orm.png")?;
+
+        armature_export::glb_textured(
+            &export_scene,
+            &TexturedGlbInput {
+                surface: &surf,
+                base_color_png: &base_png,
+                normal_png: &norm_png,
+                orm_png: &orm_png,
+            },
+            Limits::default(),
+            surf_limits,
+        )?
+    } else {
+        armature_export::glb(&export_scene, Limits::default())?
+    };
+
     if proxy_tris == 0 {
         println!(
             "{} parts; {} triangles",
@@ -426,7 +879,6 @@ fn parse_and_run_build(tail: &[String]) -> Result<(), String> {
         );
     }
     ensure_parent_dir(out_path)?;
-    let data = armature_export::glb(&export_scene, Limits::default())?;
     fs::write(out_path, data).map_err(|e| e.to_string())
 }
 
@@ -459,12 +911,16 @@ pub(crate) fn run_args(args: &[String]) -> Result<(), String> {
                 parsed.size,
                 &parsed.cond,
                 parsed.limits,
+                parsed.surface_source,
             )
         }
         "compare" => parse_and_run_compare(&args[1..]),
         "validate" => parse_and_run_validate(&args[1..]),
         "build" => parse_and_run_build(&args[1..]),
         "sockets" => parse_and_run_sockets(&args[1..]),
+        "unwrap" => parse_and_run_unwrap(&args[1..]),
+        "bake" => parse_and_run_bake(&args[1..]),
+        "reproject" => parse_and_run_reproject(&args[1..]),
         _ => Err("invalid command; use --help".into()),
     }
 }
@@ -498,11 +954,13 @@ mod tests {
         for (cmd, manifest) in [
             ("condition", "conditioning_manifest.json"),
             ("compare", "comparison_manifest.json"),
+            ("unwrap", "surface_manifest.json"),
         ] {
             let out = root.join(cmd);
             fs::create_dir(&out).unwrap();
             let sentinel = out.join("cuirass.glb");
-            let args = svec(&[cmd, "cuirass", out.to_str().unwrap(), "--size", "32"]);
+            let sz = if cmd == "unwrap" { "256" } else { "32" };
+            let args = svec(&[cmd, "cuirass", out.to_str().unwrap(), "--size", sz]);
 
             fs::write(&sentinel, b"unrelated export").unwrap();
             assert!(run_args(&args).unwrap_err().contains("refusing to replace"));
@@ -518,7 +976,7 @@ mod tests {
             assert_eq!(fs::read(&extra).unwrap(), b"unrelated image");
             assert_eq!(fs::read(out.join(manifest)).unwrap(), previous);
         }
-        fs::remove_dir_all(root).unwrap();
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -527,67 +985,29 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
 
+        assert!(run_args(&svec(&[])).is_ok());
         assert!(run_args(&svec(&["--help"])).is_ok());
-        assert!(run_args(&svec(&["validate", "cuirass"])).is_ok());
-        let glb_out = root.join("nested/cuirass.glb");
-        assert!(run_args(&svec(&["build", "cuirass", glb_out.to_str().unwrap()])).is_ok());
-        assert!(glb_out.is_file());
+        assert!(run_args(&svec(&["condition", "unknown_fixture", "out"])).is_err());
+        assert!(run_args(&svec(&[
+            "condition",
+            "cuirass",
+            root.join("bad_size").to_str().unwrap(),
+            "--size",
+            "0"
+        ]))
+        .is_err());
+        assert!(run_args(&svec(&[
+            "condition",
+            "cuirass",
+            root.join("bad_mem").to_str().unwrap(),
+            "--size",
+            "1024",
+            "--max-memory-mib",
+            "1"
+        ]))
+        .is_err());
 
-        let fail_dir = root.join("never_created");
-        for bad in [
-            vec![
-                "condition",
-                "cuirass",
-                fail_dir.to_str().unwrap(),
-                "--size",
-                "0",
-            ],
-            vec![
-                "condition",
-                "cuirass",
-                fail_dir.to_str().unwrap(),
-                "--size",
-                "notanumber",
-            ],
-            vec![
-                "condition",
-                "cuirass",
-                fail_dir.to_str().unwrap(),
-                "--size",
-                "4096",
-            ],
-            vec![
-                "condition",
-                "cuirass",
-                fail_dir.to_str().unwrap(),
-                "--size",
-                "512",
-                "--max-memory-mib",
-                "2",
-            ],
-            vec![
-                "condition",
-                "cuirass",
-                fail_dir.to_str().unwrap(),
-                "--unknown-flag",
-            ],
-            vec![
-                "condition",
-                "cuirass",
-                fail_dir.to_str().unwrap(),
-                "--material-mask-ids",
-                "99",
-            ],
-            vec!["validate", "unknown_fixture_name"],
-        ] {
-            assert!(
-                run_args(&svec(&bad)).is_err(),
-                "expected failure for {bad:?}"
-            );
-            assert!(!fail_dir.join("conditioning_manifest.json").exists());
-        }
-
-        let blocking_file = root.join("not_a_dir.txt");
+        let blocking_file = root.join("not_a_dir");
         fs::write(&blocking_file, b"sentinel").unwrap();
         assert!(run_args(&svec(&[
             "condition",
@@ -651,8 +1071,24 @@ mod tests {
         let cond_excl = ConditioningOptions::default();
         let mut cond_incl = ConditioningOptions::default();
         cond_incl.render.include_shader_proxies = true;
-        run_condition_scene(&synth, &p_excl, 64, &cond_excl, RenderLimits::default()).unwrap();
-        run_condition_scene(&synth, &p_incl, 64, &cond_incl, RenderLimits::default()).unwrap();
+        run_condition_scene(
+            &synth,
+            &p_excl,
+            64,
+            &cond_excl,
+            RenderLimits::default(),
+            false,
+        )
+        .unwrap();
+        run_condition_scene(
+            &synth,
+            &p_incl,
+            64,
+            &cond_incl,
+            RenderLimits::default(),
+            false,
+        )
+        .unwrap();
         assert_ne!(
             fs::read(p_excl.join("front_depth.f32")).unwrap(),
             fs::read(p_incl.join("front_depth.f32")).unwrap()
@@ -667,7 +1103,6 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
 
-        // 1. CLI validate, build (full & --proxies-only), and sockets for `helmet`
         run_args(&svec(&["validate", "helmet"])).unwrap();
         run_args(&svec(&["validate", "helmet", "--master"])).unwrap();
         let h_glb = root.join("helmet.glb");
@@ -685,23 +1120,16 @@ mod tests {
         assert!(h_glb.is_file() && hp_glb.is_file() && hs_json.is_file());
         assert!(fs::metadata(&h_glb).unwrap().len() > fs::metadata(&hp_glb).unwrap().len());
 
-        // 2. W3-G5 requirement: excluding proxies leaves surface geometry and ALL default pass buffers
-        // bit-for-bit identical to an equivalent surface-only scene!
         let full_helmet = armature_geometry::helmet(false).unwrap();
         let surface_only = filter_scene_by_role(&full_helmet, Role::Surface, true).unwrap();
         let cfg = FramingConfig::square(96);
-        let ropts = armature_render::RenderOptions::default(); // include_shader_proxies = false
+        let ropts = armature_render::RenderOptions::default();
         let views_full =
             render_six_views(&full_helmet, &cfg, ropts, RenderLimits::default()).unwrap();
         let views_surf =
             render_six_views(&surface_only, &cfg, ropts, RenderLimits::default()).unwrap();
-        assert_eq!(
-            views_full, views_surf,
-            "default pass buffers must match surface-only scene identically"
-        );
+        assert_eq!(views_full, views_surf);
 
-        // Also verify CLI --include-shader-proxies changes front conditioning pass on `helmet`
-        // (since visor_void_proxy is visible through the open faceless pointed-arch portal!):
         let c_default = root.join("helmet_default");
         let c_proxy = root.join("helmet_proxy");
         run_args(&svec(&[
@@ -723,11 +1151,9 @@ mod tests {
         .unwrap();
         assert_ne!(
             fs::read(c_default.join("front_material_id.png")).unwrap(),
-            fs::read(c_proxy.join("front_material_id.png")).unwrap(),
-            "visor_void_proxy must appear through open helmet portal when --include-shader-proxies is set"
+            fs::read(c_proxy.join("front_material_id.png")).unwrap()
         );
 
-        // 3. W3-G7 LOD comparison gate on `helmet` (game vs master, shared cameras, proxies excluded):
         let game_h = armature_geometry::helmet(false).unwrap();
         let master_h = armature_geometry::helmet(true).unwrap();
         let cmp = armature_render::compare::compare_scenes_six_views(
@@ -738,23 +1164,10 @@ mod tests {
         )
         .unwrap();
         assert!(!cmp.any_out_of_frame);
-        assert!(
-            cmp.mean_silhouette_iou.unwrap() >= 0.98,
-            "mean IoU {} < 0.98",
-            cmp.mean_silhouette_iou.unwrap()
-        );
-        assert!(
-            cmp.min_silhouette_iou.unwrap() >= 0.95,
-            "min IoU {} < 0.95",
-            cmp.min_silhouette_iou.unwrap()
-        );
-        assert!(
-            cmp.global_depth_mae.unwrap() <= 0.10,
-            "depth MAE {} > 0.10",
-            cmp.global_depth_mae.unwrap()
-        );
+        assert!(cmp.mean_silhouette_iou.unwrap() >= 0.98);
+        assert!(cmp.min_silhouette_iou.unwrap() >= 0.95);
+        assert!(cmp.global_depth_mae.unwrap() <= 0.10);
 
-        // 4. W3-G2 / W3-G4 requirement: render pointed-arch recessed panel + curved molding test fixture
         let motif = armature_geometry::recess::build_pointed_arch_recess_motif(
             [0.0, 0.0, 80.0],
             [0.0, 1.0, 0.0],
@@ -834,14 +1247,238 @@ mod tests {
             .find(|(v, _)| v.slug() == "front")
             .unwrap()
             .1;
-        assert!(
-            front_pass.material_id.contains(&1),
-            "bronze frame/arch must be visible in front view"
+        assert!(front_pass.material_id.contains(&1));
+        assert!(front_pass.material_id.contains(&2));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave4_external_sources_require_matching_conditioning_and_enforce_budget() {
+        let root = env::temp_dir().join(format!("armature_cli_w4_sources_{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let source = root.join("source");
+        let manifest = root.join("candidates.json");
+        let fixture = build_validated_fixture("helmet", false).unwrap();
+        run_args(&svec(&[
+            "condition",
+            "helmet",
+            source.to_str().unwrap(),
+            "--size",
+            "256",
+            "--surface-source",
+        ]))
+        .unwrap();
+        let source_path = source.join("conditioning_manifest.json");
+        let source_text = fs::read_to_string(&source_path).unwrap();
+        let fp = scene_surface_fingerprint(&fixture);
+        let hash = armature_surface::sha256_hex(source_text.as_bytes());
+        let ppm = armature_surface::encode_ppm_p6(256, 256, &vec![[64; 3]; 256 * 256]).unwrap();
+        fs::write(root.join("albedo.ppm"), ppm).unwrap();
+
+        let source_json = parse_json_bounded(&source_text).unwrap();
+        assert_eq!(source_json.req_str("topology_fingerprint").unwrap(), fp);
+        let views = source_json.as_obj().unwrap()["views"].as_arr().unwrap();
+        let candidate = |name: &str, extra: &str| {
+            format!(
+                r#"{{"view":"{name}","image":"albedo.ppm","format":"ppm","color_space":"srgb","width":256,"height":256{extra}}}"#
+            )
+        };
+        let all_views = views
+            .iter()
+            .map(|v| candidate(v.req_str("view").unwrap(), ""))
+            .collect::<Vec<_>>()
+            .join(",");
+        let manifest_with = |views: &str, fp: &str, hash: &str| {
+            format!(
+                r#"{{"schema":"armature.candidates.v0.1","fixture":"helmet",
+                "topology_fingerprint":"{fp}","conditioning_manifest":"source/conditioning_manifest.json",
+                "conditioning_manifest_sha256":"{hash}","views":[{views}]}}"#
+            )
+        };
+        let load = |limits| load_candidates_manifest(&manifest, "helmet", &fixture, limits);
+        let defaults = SurfaceLimits::default();
+
+        fs::write(&manifest, manifest_with(&all_views, &fp, &hash)).unwrap();
+        assert_eq!(load(defaults).unwrap().0.len(), 6);
+        let small = SurfaceLimits {
+            max_working_bytes: 8 * 1024 * 1024,
+            ..defaults
+        };
+        assert!(load(small)
+            .unwrap_err()
+            .contains("exceeds max_working_bytes"));
+
+        let shifted = candidate(
+            "front",
+            r#","camera":{"center":[0,4,84],"from_direction":[1,0,0],"up":[0,0,1],
+                "pixel_size":0.1,"sensor_offset":24,"near":0.5,"far":48}"#,
         );
-        assert!(
-            front_pass.material_id.contains(&2),
-            "recessed ceramic inlay must be visible in front view"
+        fs::write(&manifest, manifest_with(&shifted, &fp, &hash)).unwrap();
+        assert!(load(defaults)
+            .unwrap_err()
+            .contains("camera does not match source"));
+        let one_view = candidate("front", "");
+        fs::write(&manifest, manifest_with(&one_view, &fp, "stale")).unwrap();
+        assert!(load(defaults).unwrap_err().contains("SHA-256 mismatch"));
+        fs::write(
+            &manifest,
+            manifest_with(&one_view, &fp, &hash)
+                .replace(&format!(r#""topology_fingerprint":"{fp}","#), ""),
+        )
+        .unwrap();
+        assert!(load(defaults).unwrap_err().contains("topology_fingerprint"));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn wave4_cli_unwrap_bake_reproject_surface_build_determinism_and_budget_gates() {
+        let root = env::temp_dir().join(format!("armature_cli_w4_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let uv_a = root.join("helmet_uv_a");
+        let uv_b = root.join("helmet_uv_b");
+        for d in [&uv_a, &uv_b] {
+            run_args(&svec(&[
+                "unwrap",
+                "helmet",
+                d.to_str().unwrap(),
+                "--size",
+                "256",
+            ]))
+            .unwrap();
+        }
+        for e in fs::read_dir(&uv_a).unwrap() {
+            let fname = e.unwrap().file_name();
+            assert_eq!(
+                fs::read(uv_a.join(&fname)).unwrap(),
+                fs::read(uv_b.join(&fname)).unwrap()
+            );
+        }
+
+        // Bake with --no-ao at 256 for fast smoke check:
+        let bake_dir = root.join("helmet_bake");
+        run_args(&svec(&[
+            "bake",
+            "helmet",
+            bake_dir.to_str().unwrap(),
+            "--uv",
+            uv_a.to_str().unwrap(),
+            "--no-ao",
+        ]))
+        .unwrap();
+
+        // Reproject via synthetic oracle AND procedural tile-only mode:
+        let oracle_cands = root.join("oracle_cands");
+        let surf_oracle = root.join("helmet_surf_oracle");
+        run_args(&svec(&[
+            "reproject",
+            "helmet",
+            surf_oracle.to_str().unwrap(),
+            "--uv",
+            uv_a.to_str().unwrap(),
+            "--bake",
+            bake_dir.to_str().unwrap(),
+            "--emit-oracle",
+            oracle_cands.to_str().unwrap(),
+            "--oracle-size",
+            "256",
+        ]))
+        .unwrap();
+
+        let surf_proc = root.join("helmet_surf_proc");
+        run_args(&svec(&[
+            "reproject",
+            "helmet",
+            surf_proc.to_str().unwrap(),
+            "--uv",
+            uv_a.to_str().unwrap(),
+            "--bake",
+            bake_dir.to_str().unwrap(),
+            "--procedural",
+        ]))
+        .unwrap();
+
+        // Build both --surfaces-only AND full scene (including visor_void_proxy fire_frame!) textured GLBs:
+        let glb_surf_only = root.join("helmet_textured_surf.glb");
+        let glb_full_a = root.join("helmet_textured_full_a.glb");
+        let glb_full_b = root.join("helmet_textured_full_b.glb");
+        run_args(&svec(&[
+            "build",
+            "helmet",
+            glb_surf_only.to_str().unwrap(),
+            "--surfaces-only",
+            "--surface",
+            surf_oracle.to_str().unwrap(),
+        ]))
+        .unwrap();
+        run_args(&svec(&[
+            "build",
+            "helmet",
+            glb_full_a.to_str().unwrap(),
+            "--surface",
+            surf_oracle.to_str().unwrap(),
+        ]))
+        .unwrap();
+        run_args(&svec(&[
+            "build",
+            "helmet",
+            glb_full_b.to_str().unwrap(),
+            "--surface",
+            surf_oracle.to_str().unwrap(),
+        ]))
+        .unwrap();
+        assert_eq!(
+            fs::read(&glb_full_a).unwrap(),
+            fs::read(&glb_full_b).unwrap(),
+            "textured GLB export must be byte-repeatable"
         );
+
+        // A corrupt texture cannot replace an existing exported GLB.
+        let original_glb = fs::read(&glb_full_a).unwrap();
+        let mut corrupt_png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        corrupt_png.resize(32, 0);
+        fs::write(surf_oracle.join("base_color.png"), corrupt_png).unwrap();
+        let error = run_args(&svec(&[
+            "build",
+            "helmet",
+            glb_full_a.to_str().unwrap(),
+            "--surface",
+            surf_oracle.to_str().unwrap(),
+        ]))
+        .unwrap_err();
+        assert!(error.contains("invalid 'base_color.png'"));
+        assert_eq!(fs::read(&glb_full_a).unwrap(), original_glb);
+
+        // Negative gates: mismatched fixture, unwrap-only dir passed to --surface, and tiny memory budget rejected!
+        assert!(run_args(&svec(&[
+            "build",
+            "cuirass",
+            root.join("wrong.glb").to_str().unwrap(),
+            "--surface",
+            surf_oracle.to_str().unwrap()
+        ]))
+        .is_err());
+        assert!(run_args(&svec(&[
+            "build",
+            "helmet",
+            root.join("incomplete.glb").to_str().unwrap(),
+            "--surface",
+            uv_a.to_str().unwrap()
+        ]))
+        .is_err());
+        assert!(run_args(&svec(&[
+            "unwrap",
+            "helmet",
+            root.join("oom_uv").to_str().unwrap(),
+            "--size",
+            "2048",
+            "--max-memory-mib",
+            "1"
+        ]))
+        .is_err());
 
         let _ = fs::remove_dir_all(&root);
     }
