@@ -1,0 +1,11 @@
+[package]
+name = "armature-recipe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+armature-core = { path = "../armature-core" }
+armature-geometry = { path = "../armature-geometry" }
+armature-surface = { path = "../armature-surface" }
+armature-rig = { path = "../armature-rig" }

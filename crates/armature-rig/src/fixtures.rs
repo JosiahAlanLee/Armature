@@ -93,7 +93,7 @@ pub fn build_djinn_upper_body_rig(
         "cuirass" => (cuirass(false)?, cuirass_sockets(), true, false, false),
         other => {
             return Err(format!(
-            "unsupported armor rig fixture '{other}'; expected helmet_cuirass, helmet, or cuirass"
+            "no built-in rig for '{other}': built-in rigs are helmet_cuirass, helmet, cuirass and deformable_limb; to rig your own model, give it a 'rig' section in a recipe (docs/recipes.md)"
         ))
         }
     };

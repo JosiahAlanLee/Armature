@@ -28,6 +28,137 @@ fn pad4(b: &mut Vec<u8>) {
 }
 
 /// Legacy Wave 1–3 untextured GLB 2.0 exporter (preserved byte-for-byte unchanged!).
+/// Null Run map units per metre (`32 u = 1 m`).
+pub const MAP_UNITS_PER_METRE: f32 = 32.0;
+
+fn glb_chunks(glb: &[u8]) -> Result<(&str, &[u8]), String> {
+    if glb.len() < 20 || &glb[0..4] != b"glTF" {
+        return Err("not a GLB container".into());
+    }
+    let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+    if &glb[16..20] != b"JSON" || 20 + json_len > glb.len() {
+        return Err("GLB JSON chunk missing or truncated".into());
+    }
+    let json = std::str::from_utf8(&glb[20..20 + json_len]).map_err(|e| e.to_string())?;
+    let rest = &glb[20 + json_len..];
+    if rest.is_empty() {
+        return Ok((json, rest));
+    }
+    if rest.len() < 8 || &rest[4..8] != b"BIN\0" {
+        return Err("GLB BIN chunk header missing".into());
+    }
+    Ok((json, rest))
+}
+
+/// Index of the `]` closing the array whose `[` is at `open` (string-aware).
+fn matching_bracket(text: &[u8], open: usize) -> Result<usize, String> {
+    let (mut depth, mut in_str, mut esc) = (0i32, false, false);
+    for (i, &c) in text.iter().enumerate().skip(open) {
+        if in_str {
+            match (esc, c) {
+                (true, _) => esc = false,
+                (false, b'\\') => esc = true,
+                (false, b'"') => in_str = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            b'"' => in_str = true,
+            b'[' | b'{' => depth += 1,
+            b']' | b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    Err("unbalanced JSON array in GLB".into())
+}
+
+/// Re-express an Armature GLB in other units without touching vertex, joint or animation data:
+/// every scene root is parented under one new `armature_units` node scaled by
+/// `1 / map_units_per_unit` (`32.0` gives metres, the glTF convention), and `asset.extras`
+/// records the change. A factor of `1.0` returns the input unchanged.
+pub fn glb_with_unit_scale(glb: &[u8], map_units_per_unit: f32) -> Result<Vec<u8>, String> {
+    if !map_units_per_unit.is_finite() || map_units_per_unit <= 0.0 {
+        return Err("unit scale must be finite and positive".into());
+    }
+    if map_units_per_unit == 1.0 {
+        return Ok(glb.to_vec());
+    }
+    let (json, bin_chunk) = glb_chunks(glb)?;
+    let doc = armature_surface::json::parse_json_bounded(json.trim_end())?;
+    let root = doc.as_obj()?;
+    let node_count = root.get("nodes").ok_or("GLB has no nodes")?.as_arr()?.len();
+    let scenes = root.get("scenes").ok_or("GLB has no scenes")?.as_arr()?;
+    if scenes.len() != 1 {
+        return Err("expected exactly one scene".into());
+    }
+    let roots: Vec<String> = scenes[0]
+        .as_obj()?
+        .get("nodes")
+        .ok_or("scene has no nodes")?
+        .as_arr()?
+        .iter()
+        .map(|v| v.as_u32().map(|n| n.to_string()))
+        .collect::<Result<_, _>>()?;
+    let old_scene = format!(r#""scenes":[{{"nodes":[{}]}}]"#, roots.join(","));
+    if json.matches(&old_scene).count() != 1 {
+        return Err("unexpected GLB scene layout (not written by Armature?)".into());
+    }
+    let s = 1.0 / map_units_per_unit;
+    let mut text = json.trim_end().replacen(
+        &old_scene,
+        &format!(r#""scenes":[{{"nodes":[{node_count}]}}]"#),
+        1,
+    );
+    // Armature writes the top-level node array straight after the scene list.
+    let marker = format!(r#""scenes":[{{"nodes":[{node_count}]}}],"nodes":["#);
+    let nodes_at = text
+        .find(&marker)
+        .map(|i| i + marker.len() - 1)
+        .ok_or("top-level nodes array not found after scenes")?;
+    let close = matching_bracket(text.as_bytes(), nodes_at)?;
+    let unit_node = format!(
+        r#",{{"name":"armature_units","scale":[{s},{s},{s}],"children":[{}],"extras":{{"map_units_per_unit":{map_units_per_unit}}}}}"#,
+        roots.join(",")
+    );
+    text.insert_str(close, &unit_node);
+    let units = if (map_units_per_unit - MAP_UNITS_PER_METRE).abs() < 1e-6 {
+        "metres".to_string()
+    } else {
+        format!("map_units_div_{map_units_per_unit}")
+    };
+    let old_units = r#""units":"map_units""#;
+    if !text.contains(old_units) {
+        return Err("GLB asset extras do not declare map units".into());
+    }
+    text = text.replacen(
+        old_units,
+        &format!(r#""units":"{units}","source_units":"map_units","map_units_per_unit":{map_units_per_unit}"#),
+        1,
+    );
+    armature_surface::json::parse_json_bounded(&text)
+        .map_err(|e| format!("unit-scaled GLB JSON failed to re-parse: {e}"))?;
+    let mut json_bytes = text.into_bytes();
+    while json_bytes.len() % 4 != 0 {
+        json_bytes.push(b' ');
+    }
+    let total = 12 + 8 + json_bytes.len() + bin_chunk.len();
+    let mut out = Vec::with_capacity(total);
+    out.extend(b"glTF");
+    out.extend(2u32.to_le_bytes());
+    out.extend((total as u32).to_le_bytes());
+    out.extend((json_bytes.len() as u32).to_le_bytes());
+    out.extend(b"JSON");
+    out.extend(json_bytes);
+    out.extend(bin_chunk);
+    Ok(out)
+}
+
 pub fn glb(scene: &Scene, limits: Limits) -> Result<Vec<u8>, String> {
     scene.validate(limits)?;
     let mut bin = Vec::new();
@@ -1371,7 +1502,7 @@ pub fn glb_animated(
     out.extend(b"JSON");
     out.extend(json);
     append_u32(&mut out, bin.len() as u32);
-    out.extend(b"BIN ");
+    out.extend(b"BIN\0");
     out.extend(bin);
     Ok(out)
 }
@@ -1406,7 +1537,7 @@ pub fn verify_animated_glb_pose_reconstruction(
     let j_str = std::str::from_utf8(&glb_bytes[20..20 + j_len]).map_err(|_| "bad GLB UTF-8")?;
     let b_off = 20 + j_len;
     let b_len = read_u32(b_off) as usize;
-    if &glb_bytes[b_off + 4..b_off + 8] != b"BIN " || b_off + 8 + b_len != glb_bytes.len() {
+    if &glb_bytes[b_off + 4..b_off + 8] != b"BIN\0" || b_off + 8 + b_len != glb_bytes.len() {
         return Err("invalid GLB BIN chunk".into());
     }
     let bin = &glb_bytes[b_off + 8..b_off + 8 + b_len];
@@ -2064,5 +2195,46 @@ mod tests {
         )
         .unwrap();
         assert!(err_limb < 1e-4, "weighted limb GLB err = {err_limb}");
+    }
+}
+
+#[cfg(test)]
+mod unit_scale_tests {
+    use super::*;
+    use armature_core::Limits;
+
+    #[test]
+    fn metres_rewrite_wraps_roots_keeps_bin_and_is_a_no_op_at_one() {
+        let scene = armature_geometry::helmet(false).unwrap();
+        let src = glb(&scene, Limits::default()).unwrap();
+        assert_eq!(glb_with_unit_scale(&src, 1.0).unwrap(), src);
+        let out = glb_with_unit_scale(&src, MAP_UNITS_PER_METRE).unwrap();
+        let total = u32::from_le_bytes(out[8..12].try_into().unwrap()) as usize;
+        assert_eq!(total, out.len());
+        let (json_in, bin_in) = glb_chunks(&src).unwrap();
+        let (json_out, bin_out) = glb_chunks(&out).unwrap();
+        assert_eq!(bin_in, bin_out, "vertex data must not change");
+        let a = armature_surface::json::parse_json_bounded(json_in.trim_end()).unwrap();
+        let b = armature_surface::json::parse_json_bounded(json_out.trim_end()).unwrap();
+        let n_in = a.as_obj().unwrap()["nodes"].as_arr().unwrap().len();
+        let nodes = b.as_obj().unwrap()["nodes"].as_arr().unwrap();
+        assert_eq!(nodes.len(), n_in + 1);
+        let unit = nodes[n_in].as_obj().unwrap();
+        assert_eq!(unit["name"].as_str().unwrap(), "armature_units");
+        let sc = unit["scale"].as_arr().unwrap();
+        assert!((sc[0].as_f64().unwrap() - 1.0 / 32.0).abs() < 1e-9);
+        assert_eq!(unit["children"].as_arr().unwrap().len(), n_in);
+        let roots = b.as_obj().unwrap()["scenes"].as_arr().unwrap()[0]
+            .as_obj()
+            .unwrap()["nodes"]
+            .as_arr()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u32().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(roots, [n_in as u32]);
+        assert!(json_out.contains(r#""units":"metres""#));
+        assert!(glb_with_unit_scale(&src, 0.0).is_err());
+        assert!(glb_with_unit_scale(b"not a glb at all....", 32.0).is_err());
     }
 }

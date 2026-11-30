@@ -9,6 +9,7 @@ dependencies = [
  "armature-core",
  "armature-export",
  "armature-geometry",
+ "armature-recipe",
  "armature-render",
  "armature-rig",
  "armature-surface",
@@ -34,6 +35,16 @@ name = "armature-geometry"
 version = "0.1.0"
 dependencies = [
  "armature-core",
+]
+
+[[package]]
+name = "armature-recipe"
+version = "0.1.0"
+dependencies = [
+ "armature-core",
+ "armature-geometry",
+ "armature-rig",
+ "armature-surface",
 ]
 
 [[package]]

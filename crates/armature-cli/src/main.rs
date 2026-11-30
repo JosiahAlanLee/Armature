@@ -1,12 +1,14 @@
 use armature_core::{Limits, Role, Scene};
 use armature_export::{
-    verify_animated_glb_pose_reconstruction, AnimatedGlbInput, TexturedGlbInput,
+    glb_with_unit_scale, verify_animated_glb_pose_reconstruction, AnimatedGlbInput,
+    TexturedGlbInput, MAP_UNITS_PER_METRE,
 };
 use armature_geometry::{
     fixture_names_csv, lookup_fixture,
     socket::{filter_scene_by_role, sockets_manifest_json},
     validate::validate_closed_solid,
 };
+use armature_recipe::Recipe;
 use armature_render::{
     compare::{compare_and_write_six_views, ComparisonConfig, FramingPolicy},
     encode::{decode_rgb8_atlas_png, render_and_write_conditioning_with_fingerprint},
@@ -25,17 +27,19 @@ use armature_surface::{
     BakeConfig, MaterialTileSet, ReprojectConfig, SurfaceLimits, UnwrapConfig, SURFACE_SCHEMA_V01,
 };
 use std::{
+    collections::BTreeMap,
     env, fs,
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::{Mutex, OnceLock},
 };
 
 const HELP_TEXT: &str = "\
 Armature headless procedural asset, surface & articulation compiler (v0.1 / Wave 5)
 
-Usage:
+Usage (<fixture> is a built-in fixture name or a path to a recipe .json; see docs/recipes.md):
   armature validate <fixture> [--master]
-  armature build <fixture> <output.glb> [--master] [--proxies-only | --surfaces-only] [--surface <surface_dir>] [--max-memory-mib <mib>]
+  armature build <fixture> <output.glb> [--master] [--proxies-only | --surfaces-only] [--surface <surface_dir>] [--metres | --unit-scale <map_units_per_unit>] [--max-memory-mib <mib>]
   armature sockets <fixture> <output.json>
   armature condition <fixture> <out_dir> [options]
   armature compare <fixture> <out_dir> [options]
@@ -44,7 +48,7 @@ Usage:
   armature reproject <fixture> <out_dir> --uv <uv_dir> [--bake <bake_dir>] [--candidates <candidates.json> | --procedural | --emit-oracle <dir>] [--max-memory-mib <mib>]
   armature rig <fixture> <out_dir> [--max-memory-mib <mib>]
   armature validate-rig <fixture> --rig <rig_dir> [--master] [--max-memory-mib <mib>]
-  armature animate <fixture> <output.glb> [--rig <rig_dir>] [--surface <surface_dir>] [--master] [--surfaces-only] [--max-memory-mib <mib>]
+  armature animate <fixture> <output.glb> [--rig <rig_dir>] [--surface <surface_dir>] [--master] [--surfaces-only] [--metres | --unit-scale <map_units_per_unit>] [--max-memory-mib <mib>]
   armature pose <fixture> <out_dir> --rig <rig_dir> --clip <CLIP> (--frame <n> | --time <sec>) [--surface <surface_dir>] [--size <px>] [--include-shader-proxies] [--max-memory-mib <mib>]
   armature check-motion <fixture> <out_dir> --rig <rig_dir> [--size <px>] [--max-memory-mib <mib>]
 
@@ -53,6 +57,12 @@ Fixtures (constructed procedurally in memory):
   helmet          Hollow Armored Djinn helmet + gorget + recessed inlays + visor ShaderProxy
   helmet_cuirass  Combined world-space Cuirass 01 + Helmet + Gorget alignment assembly
   deformable_limb Synthetic 2-bone weighted cylindrical sleeve for LBS & seam tests (Wave 5)
+
+Recipes (armature.recipe.v0.1 JSON; docs/recipes.md): pass the file path in place of a fixture,
+e.g. examples/recipes/cage_lamp.json or examples/recipes/lever_switch.json (rigged).
+
+Units: GLBs are written in map units (32 u = 1 m). --metres wraps the scene in one node scaled
+by 1/32 for glTF tools that expect metres; vertex, joint and animation data are unchanged.
 
 Condition options:
   --size <px>                   Square viewport size in pixels (default: 1024)
@@ -104,9 +114,86 @@ fn validate_scene_solids(scene: &Scene) -> Result<(usize, usize), String> {
     Ok((surf_tris, proxy_tris))
 }
 
+fn recipe_registry() -> &'static Mutex<BTreeMap<String, Recipe>> {
+    static REGISTRY: OnceLock<Mutex<BTreeMap<String, Recipe>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn registered_recipe(name: &str) -> Option<Recipe> {
+    recipe_registry().lock().ok()?.get(name).cloned()
+}
+
+/// A target argument naming a `.json` file (or any existing file) is a recipe: load it, register
+/// it under its own `name`, and return that name so manifests and stage-to-stage checks see a
+/// clean identifier. Anything else passes through unchanged.
+fn resolve_target_arg(arg: &str) -> Result<String, String> {
+    if lookup_fixture(arg).is_ok() || arg == "deformable_limb" {
+        return Ok(arg.to_string());
+    }
+    let path = Path::new(arg);
+    if !(arg.ends_with(".json") || path.is_file()) {
+        return Ok(arg.to_string());
+    }
+    let recipe = Recipe::load(path)?;
+    if lookup_fixture(&recipe.name).is_ok() || recipe.name == "deformable_limb" {
+        return Err(format!(
+            "recipe name '{}' collides with a built-in fixture; rename the recipe",
+            recipe.name
+        ));
+    }
+    let name = recipe.name.clone();
+    recipe_registry()
+        .lock()
+        .map_err(|_| "recipe registry poisoned".to_string())?
+        .insert(name.clone(), recipe);
+    Ok(name)
+}
+
+fn check_target(name: &str) -> Result<(), String> {
+    if registered_recipe(name).is_some() {
+        return Ok(());
+    }
+    lookup_fixture(name)
+        .map(|_| ())
+        .map_err(|e| format!("{e}, or a path to a recipe .json"))
+}
+
+fn build_target_scene(name: &str, master: bool) -> Result<Scene, String> {
+    if let Some(recipe) = registered_recipe(name) {
+        return recipe.build_scene(master);
+    }
+    let desc = lookup_fixture(name).map_err(|e| format!("{e}, or a path to a recipe .json"))?;
+    (desc.build)(master)
+}
+
+fn rig_bundle_for(name: &str, limits: RigLimits) -> Result<armature_recipe::RigBundle, String> {
+    match registered_recipe(name) {
+        Some(recipe) => recipe.rig_bundle(limits),
+        None => build_rig_fixture(name, limits),
+    }
+}
+
+/// `--metres` or `--unit-scale <map_units_per_unit>` at `opts[i]`: returns the factor and how
+/// many arguments it used, or `None` when `opts[i]` is not a units flag.
+fn parse_units_flag(opts: &[String], i: usize) -> Result<Option<(f32, usize)>, String> {
+    match opts[i].as_str() {
+        "--metres" | "--meters" => Ok(Some((MAP_UNITS_PER_METRE, 1))),
+        "--unit-scale" => {
+            let v = opts.get(i + 1).ok_or("missing value after --unit-scale")?;
+            let f: f32 = v
+                .parse()
+                .map_err(|_| format!("invalid --unit-scale '{v}' (map units per output unit)"))?;
+            if !f.is_finite() || f <= 0.0 {
+                return Err("--unit-scale must be a positive number".into());
+            }
+            Ok(Some((f, 2)))
+        }
+        _ => Ok(None),
+    }
+}
+
 fn build_validated_fixture(fixture_name: &str, master: bool) -> Result<Scene, String> {
-    let desc = lookup_fixture(fixture_name)?;
-    let scene = (desc.build)(master)?;
+    let scene = build_target_scene(fixture_name, master)?;
     validate_scene_solids(&scene)?;
     Ok(scene)
 }
@@ -195,7 +282,7 @@ fn parse_condition_cmd(tail: &[String]) -> Result<ParsedConditionCmd, String> {
         ));
     }
     let fixture = tail[0].clone();
-    lookup_fixture(&fixture)?;
+    check_target(&fixture)?;
     let out_dir = PathBuf::from(&tail[1]);
 
     let mut size = 1024u32;
@@ -350,7 +437,7 @@ fn parse_and_run_compare(tail: &[String]) -> Result<(), String> {
         ));
     }
     let fixture = &tail[0];
-    lookup_fixture(fixture)?;
+    check_target(fixture)?;
     let out_dir = PathBuf::from(&tail[1]);
     let mut size = 1024u32;
     let mut policy = FramingPolicy::UnionBounds;
@@ -452,7 +539,7 @@ fn parse_and_run_unwrap(tail: &[String]) -> Result<(), String> {
         ));
     }
     let fixture = &tail[0];
-    lookup_fixture(fixture)?;
+    check_target(fixture)?;
     let out_dir = PathBuf::from(&tail[1]);
 
     let mut cfg = UnwrapConfig::default();
@@ -514,7 +601,7 @@ fn parse_and_run_bake(tail: &[String]) -> Result<(), String> {
         ));
     }
     let fixture = &tail[0];
-    lookup_fixture(fixture)?;
+    check_target(fixture)?;
     let out_dir = PathBuf::from(&tail[1]);
 
     let mut size_opt: Option<u32> = None;
@@ -617,7 +704,7 @@ fn parse_and_run_reproject(tail: &[String]) -> Result<(), String> {
         ));
     }
     let fixture = &tail[0];
-    lookup_fixture(fixture)?;
+    check_target(fixture)?;
     let out_dir = PathBuf::from(&tail[1]);
 
     let mut uv_dir: Option<PathBuf> = None;
@@ -776,6 +863,7 @@ fn parse_and_run_build(tail: &[String]) -> Result<(), String> {
     let mut role_filter: Option<Role> = None;
     let mut surface_dir: Option<PathBuf> = None;
     let mut surf_limits = SurfaceLimits::default();
+    let mut unit_scale = 1.0f32;
 
     let mut i = 2usize;
     while i < tail.len() {
@@ -810,7 +898,14 @@ fn parse_and_run_build(tail: &[String]) -> Result<(), String> {
                 surf_limits = parse_surface_limits_mib(val)?;
                 i += 2;
             }
-            other => return Err(format!("invalid build flag '{other}'; use --help")),
+            other => {
+                if let Some((f, used)) = parse_units_flag(tail, i)? {
+                    unit_scale = f;
+                    i += used;
+                    continue;
+                }
+                return Err(format!("invalid build flag '{other}'; use --help"));
+            }
         }
     }
 
@@ -891,6 +986,7 @@ fn parse_and_run_build(tail: &[String]) -> Result<(), String> {
             surf_tris + proxy_tris
         );
     }
+    let data = glb_with_unit_scale(&data, unit_scale)?;
     ensure_parent_dir(out_path)?;
     fs::write(out_path, data).map_err(|e| e.to_string())
 }
@@ -899,9 +995,13 @@ fn parse_and_run_sockets(tail: &[String]) -> Result<(), String> {
     let [fixture, out_raw] = tail else {
         return Err("usage: armature sockets <fixture> <output.json>".into());
     };
-    let desc = lookup_fixture(fixture)?;
-    let sockets = (desc.sockets)();
-    let json = sockets_manifest_json(desc.name, &sockets)?;
+    let sockets = match registered_recipe(fixture) {
+        Some(recipe) => recipe.sockets(),
+        None => (lookup_fixture(fixture)
+            .map_err(|e| format!("{e}, or a path to a recipe .json"))?
+            .sockets)(),
+    };
+    let json = sockets_manifest_json(fixture, &sockets)?;
     let out_path = Path::new(out_raw);
     ensure_parent_dir(out_path)?;
     fs::write(out_path, json).map_err(|e| e.to_string())?;
@@ -977,7 +1077,7 @@ fn parse_and_run_rig(tail: &[String]) -> Result<(), String> {
             other => return Err(format!("unknown rig option '{other}'; use --help")),
         }
     }
-    let (_scene, spec, vrig, bindings, anims) = build_rig_fixture(&fixture, limits)?;
+    let (_scene, spec, vrig, bindings, anims) = rig_bundle_for(&fixture, limits)?;
     write_rig_bundle(&out_dir, &spec, &vrig, &bindings, &anims, limits)?;
     println!(
         "rigged {fixture}: {} joints, {} sockets, {} bound parts, {} clips -> {}",
@@ -1113,6 +1213,7 @@ fn parse_and_run_animate(tail: &[String]) -> Result<(), String> {
     let mut surfaces_only = false;
     let mut rig_limits = RigLimits::default();
     let mut surf_limits = SurfaceLimits::default();
+    let mut unit_scale = 1.0f32;
 
     let mut i = 0usize;
     while i < opts.len() {
@@ -1143,7 +1244,14 @@ fn parse_and_run_animate(tail: &[String]) -> Result<(), String> {
                 surf_limits = parse_surface_limits_mib(v)?;
                 i += 2;
             }
-            other => return Err(format!("unknown animate option '{other}'; use --help")),
+            other => {
+                if let Some((f, used)) = parse_units_flag(&opts, i)? {
+                    unit_scale = f;
+                    i += used;
+                    continue;
+                }
+                return Err(format!("unknown animate option '{other}'; use --help"));
+            }
         }
     }
 
@@ -1229,6 +1337,8 @@ fn parse_and_run_animate(tail: &[String]) -> Result<(), String> {
         c0.duration_sec() * 0.5,
     )?;
 
+    // Units are applied after verification: the rewrite only adds a scaled parent node.
+    let glb_bytes = glb_with_unit_scale(&glb_bytes, unit_scale)?;
     ensure_parent_dir(&out_path)?;
     fs::write(&out_path, &glb_bytes).map_err(|e| e.to_string())?;
     println!(
@@ -1449,6 +1559,11 @@ pub(crate) fn run_args(args: &[String]) -> Result<(), String> {
         println!("{HELP_TEXT}");
         return Ok(());
     }
+    let mut owned = args.to_vec();
+    if owned.len() >= 2 && !owned[1].starts_with("--") {
+        owned[1] = resolve_target_arg(&owned[1])?;
+    }
+    let args = owned.as_slice();
     match args[0].as_str() {
         "condition" => {
             let parsed = parse_condition_cmd(&args[1..])?;
@@ -1494,6 +1609,80 @@ mod tests {
     use super::*;
     use armature_core::{Material, Mesh, Part};
     use armature_render::render_six_views;
+
+    #[test]
+    fn recipe_paths_run_build_metres_sockets_rig_and_motion() {
+        let ex = |n: &str| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../examples/recipes")
+                .join(n)
+                .to_string_lossy()
+                .into_owned()
+        };
+        let (lamp, switch) = (ex("cage_lamp.json"), ex("lever_switch.json"));
+        let root = env::temp_dir().join(format!("armature_cli_recipes_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let p = |n: &str| root.join(n).to_string_lossy().into_owned();
+
+        run_args(&svec(&["validate", &lamp, "--master"])).unwrap();
+        run_args(&svec(&["build", &lamp, &p("lamp.glb")])).unwrap();
+        run_args(&svec(&["build", &lamp, &p("lamp-m.glb"), "--metres"])).unwrap();
+        let (a, b) = (
+            fs::read(p("lamp.glb")).unwrap(),
+            fs::read(p("lamp-m.glb")).unwrap(),
+        );
+        assert_ne!(a, b);
+        assert!(String::from_utf8_lossy(&b).contains(r#""units":"metres""#));
+        run_args(&svec(&["sockets", &lamp, &p("lamp-sockets.json")])).unwrap();
+        let sj = fs::read_to_string(p("lamp-sockets.json")).unwrap();
+        assert!(sj.contains(r#""fixture": "cage_lamp""#) && sj.contains("light_origin"));
+        let e = run_args(&svec(&["rig", &lamp, &p("lamp-rig")])).unwrap_err();
+        assert!(e.contains("no 'rig' section"), "{e}");
+
+        run_args(&svec(&["rig", &switch, &p("sw-rig")])).unwrap();
+        run_args(&svec(&[
+            "validate-rig",
+            &switch,
+            "--rig",
+            &p("sw-rig"),
+            "--master",
+        ]))
+        .unwrap();
+        run_args(&svec(&[
+            "check-motion",
+            &switch,
+            &p("sw-motion"),
+            "--rig",
+            &p("sw-rig"),
+            "--size",
+            "128",
+        ]))
+        .unwrap();
+        run_args(&svec(&[
+            "animate",
+            &switch,
+            &p("sw.glb"),
+            "--rig",
+            &p("sw-rig"),
+            "--metres",
+        ]))
+        .unwrap();
+        // A recipe may not shadow a built-in fixture.
+        let shadow = root.join("shadow.json");
+        fs::write(
+            &shadow,
+            fs::read_to_string(&lamp).unwrap().replacen(
+                r#""name": "cage_lamp""#,
+                r#""name": "helmet""#,
+                1,
+            ),
+        )
+        .unwrap();
+        let e = run_args(&svec(&["validate", &shadow.to_string_lossy()])).unwrap_err();
+        assert!(e.contains("collides with a built-in fixture"), "{e}");
+        let _ = fs::remove_dir_all(&root);
+    }
 
     fn svec(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()

@@ -51,12 +51,7 @@ fn dome_point(a: f32, z: f32, radial_offset: f32) -> Vec3 {
 }
 
 fn regular_ellipse_ring(rx: f32, ry: f32, n: usize) -> Vec<[f32; 2]> {
-    (0..n)
-        .map(|i| {
-            let a = TAU * (i as f32) / (n as f32);
-            [rx * a.cos(), ry * a.sin()]
-        })
-        .collect()
+    crate::sweep::ellipse_ring_points(rx, ry, n)
 }
 
 /// Parametric outer surface of the flared gorget skirt (`z in [73.65, 76.95]`), contoured to clear
@@ -663,41 +658,44 @@ pub fn helmet(master: bool) -> Result<Scene, String> {
 pub fn helmet_sockets() -> Vec<Socket> {
     vec![
         Socket {
-            name: "neck_base",
-            attachment: "neck",
+            name: "neck_base".into(),
+            attachment: "neck".into(),
             position: [0.0, 0.0, 74.50],
             forward: [1.0, 0.0, 0.0],
             left: [0.0, 1.0, 0.0],
             up: [0.0, 0.0, 1.0],
-            description: "Gorget lower seating reference over upper cuirass collar.",
+            description: "Gorget lower seating reference over upper cuirass collar.".into(),
         },
         Socket {
-            name: "head_pivot",
-            attachment: "head",
+            name: "head_pivot".into(),
+            attachment: "head".into(),
             position: [0.0, 0.0, 79.45],
             forward: [1.0, 0.0, 0.0],
             left: [0.0, 1.0, 0.0],
             up: [0.0, 0.0, 1.0],
             description:
-                "Cervical yaw/pitch clearance pivot between gorget throat collar and helmet base.",
+                "Cervical yaw/pitch clearance pivot between gorget throat collar and helmet base."
+                    .into(),
         },
         Socket {
-            name: "visor_cavity",
-            attachment: "head",
+            name: "visor_cavity".into(),
+            attachment: "head".into(),
             position: [0.65, 0.0, 85.20],
             forward: [1.0, 0.0, 0.0],
             left: [0.0, 1.0, 0.0],
             up: [0.0, 0.0, 1.0],
-            description: "Interior cranial void anchor for external shader proxy experiments.",
+            description: "Interior cranial void anchor for external shader proxy experiments."
+                .into(),
         },
         Socket {
-            name: "crown_apex",
-            attachment: "head",
+            name: "crown_apex".into(),
+            attachment: "head".into(),
             position: [0.0, 0.0, 95.62],
             forward: [1.0, 0.0, 0.0],
             left: [0.0, 1.0, 0.0],
             up: [0.0, 0.0, 1.0],
-            description: "Top cupola finial reference socket within the 96-unit design envelope.",
+            description: "Top cupola finial reference socket within the 96-unit design envelope."
+                .into(),
         },
     ]
 }

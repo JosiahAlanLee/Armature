@@ -336,6 +336,142 @@ pub fn load_bounded_rgb_image(
     Ok(img)
 }
 
+/// Material families the procedural tile fallback recognises from words in a material name.
+/// Names matching none of them (and the original `ceramic`, `cobalt` names) keep the earlier
+/// patterns, so existing fixtures produce byte-identical tiles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaterialFamily {
+    /// Cast or forged metal: low-frequency mottling plus fine pitting.
+    Metal,
+    /// Wired glass: faint waviness with an embedded square wire mesh.
+    WiredGlass,
+    /// Painted metal: orange-peel texture with chipped patches.
+    Paint,
+    /// Rubber, tar, felt: fine even noise.
+    Rubber,
+    /// Wood and timber: warped grain stripes.
+    Wood,
+    /// Stone, brick, concrete, plaster: speckle plus mottling.
+    Masonry,
+}
+
+impl MaterialFamily {
+    pub fn from_name(name: &str) -> Option<Self> {
+        let n = name.to_ascii_lowercase();
+        let has = |words: &[&str]| words.iter().any(|w| n.contains(w));
+        if has(&["glass"]) {
+            Some(Self::WiredGlass)
+        } else if has(&["paint", "lacquer", "enamel_paint"]) {
+            Some(Self::Paint)
+        } else if has(&["iron", "steel", "metal", "wire", "rivet", "zinc", "chrome"]) {
+            Some(Self::Metal)
+        } else if has(&["rubber", "tar", "bitumen", "felt"]) {
+            Some(Self::Rubber)
+        } else if has(&["wood", "timber", "plank"]) {
+            Some(Self::Wood)
+        } else if has(&["stone", "brick", "concrete", "plaster", "masonry"]) {
+            Some(Self::Masonry)
+        } else {
+            None
+        }
+    }
+}
+
+fn fnv1a32(bytes: &[u8]) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for &b in bytes {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+fn hash3(x: u32, y: u32, seed: u32) -> f32 {
+    let mut h = x
+        .wrapping_mul(0x8da6_b343)
+        .wrapping_add(y.wrapping_mul(0xd816_3841))
+        .wrapping_add(seed.wrapping_mul(0xcb1a_b31f));
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x7feb_352d);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x846c_a68b);
+    h ^= h >> 16;
+    (h >> 8) as f32 / (1u32 << 24) as f32
+}
+
+/// Value noise on a `cells × cells` lattice that wraps at the tile edge (seamless), in `[0, 1)`.
+fn periodic_value_noise(u: f32, v: f32, cells: u32, seed: u32) -> f32 {
+    let (x, y) = (
+        u.rem_euclid(1.0) * cells as f32,
+        v.rem_euclid(1.0) * cells as f32,
+    );
+    let (x0, y0) = (x.floor(), y.floor());
+    let (fx, fy) = (x - x0, y - y0);
+    let (sx, sy) = (fx * fx * (3.0 - 2.0 * fx), fy * fy * (3.0 - 2.0 * fy));
+    let (i0, j0) = (x0 as u32 % cells, y0 as u32 % cells);
+    let (i1, j1) = ((i0 + 1) % cells, (j0 + 1) % cells);
+    let a = hash3(i0, j0, seed);
+    let b = hash3(i1, j0, seed);
+    let c = hash3(i0, j1, seed);
+    let d = hash3(i1, j1, seed);
+    let top = a + sx * (b - a);
+    let bot = c + sx * (d - c);
+    top + sy * (bot - top)
+}
+
+/// Periodic fractal noise in roughly `[-0.5, 0.5]` (octaves double the lattice, so it stays seamless).
+fn periodic_fbm(u: f32, v: f32, cells: u32, octaves: u32, seed: u32) -> f32 {
+    let (mut sum, mut amp, mut norm) = (0.0f32, 1.0f32, 0.0f32);
+    for o in 0..octaves {
+        sum += amp * (periodic_value_noise(u, v, cells << o, seed.wrapping_add(o * 7919)) - 0.5);
+        norm += amp;
+        amp *= 0.5;
+    }
+    sum / norm
+}
+
+/// Lighting-free multiplicative grain (mean close to 1.0) for a recognised material family.
+fn family_grain(family: MaterialFamily, u: f32, v: f32, seed: u32) -> f32 {
+    match family {
+        MaterialFamily::Metal => {
+            let mottle = periodic_fbm(u, v, 4, 3, seed);
+            let pit = periodic_value_noise(u, v, 48, seed ^ 0x5bd1);
+            let pits = if pit > 0.86 {
+                -0.22 * (pit - 0.86) / 0.14
+            } else {
+                0.0
+            };
+            1.0 + 0.24 * mottle + pits + 0.02
+        }
+        MaterialFamily::WiredGlass => {
+            // Square wire mesh, 8 cells per tile, ~1/14 of a cell wide, with a soft edge.
+            let line = |t: f32| {
+                let d = ((t * 8.0).fract() - 0.5).abs() * 2.0; // 1 at the wire, 0 mid-cell
+                ((d - 0.86) / 0.14).clamp(0.0, 1.0)
+            };
+            let wire = line(u).max(line(v));
+            let wave = periodic_fbm(u, v, 3, 2, seed);
+            1.0 + 0.08 * wave - 0.45 * wire + 0.06
+        }
+        MaterialFamily::Paint => {
+            let peel = periodic_fbm(u, v, 24, 2, seed);
+            let chip = periodic_fbm(u, v, 5, 3, seed ^ 0x9e37);
+            let chipped = if chip > 0.22 { -0.35 } else { 0.0 };
+            1.0 + 0.05 * peel + chipped + 0.02
+        }
+        MaterialFamily::Rubber => 1.0 + 0.28 * periodic_fbm(u, v, 32, 2, seed),
+        MaterialFamily::Wood => {
+            let warp = periodic_fbm(u, v, 3, 2, seed);
+            let grain = (std::f32::consts::TAU * (12.0 * v + 1.5 * warp)).sin();
+            1.0 + 0.10 * grain + 0.10 * periodic_fbm(u, v, 6, 2, seed ^ 0x51ed)
+        }
+        MaterialFamily::Masonry => {
+            let speck = periodic_value_noise(u, v, 64, seed) - 0.5;
+            1.0 + 0.16 * periodic_fbm(u, v, 4, 3, seed ^ 0x2545) + 0.12 * speck
+        }
+    }
+}
+
 /// Synthesize a deterministic, lighting-free, seamlessly tileable `size × size` material tile
 /// anchored to `base_color` linear RGB (for `--procedural` smoke tests and `11.2` tile-only fallback).
 pub fn synthesize_seamless_material_tile(
@@ -352,6 +488,8 @@ pub fn synthesize_seamless_material_tile(
         base_color_linear[2].clamp(0.005, 0.98),
     ];
 
+    let family = MaterialFamily::from_name(material_name);
+    let seed = fnv1a32(material_name.as_bytes());
     for y in 0..n {
         let v = (y as f32) / (n as f32);
         for x in 0..n {
@@ -368,6 +506,8 @@ pub fn synthesize_seamless_material_tile(
                 let m1 = (TAU * 3.0 * u + TAU * 5.0 * v).sin();
                 let m2 = (TAU * 6.0 * u - TAU * 3.0 * v).cos();
                 1.0 + 0.075 * m1 * m2
+            } else if let Some(family) = family {
+                family_grain(family, u, v, seed)
             } else {
                 // Brushed / hammered bronze grain (mean gain = 1.0, lighting-free!)
                 let brush = (TAU * 14.0 * v + 0.35 * (TAU * 3.0 * u).sin()).sin();
@@ -387,5 +527,64 @@ pub fn synthesize_seamless_material_tile(
         height: n,
         color_space: ColorSpace::Srgb,
         pixels,
+    }
+}
+
+#[cfg(test)]
+mod family_tile_tests {
+    use super::*;
+
+    #[test]
+    fn families_are_recognised_and_old_names_keep_their_patterns() {
+        assert_eq!(
+            MaterialFamily::from_name("cast_iron"),
+            Some(MaterialFamily::Metal)
+        );
+        assert_eq!(
+            MaterialFamily::from_name("wired_glass"),
+            Some(MaterialFamily::WiredGlass)
+        );
+        assert_eq!(
+            MaterialFamily::from_name("conduit_paint"),
+            Some(MaterialFamily::Paint)
+        );
+        for old in ["bronze", "ceramic", "cobalt", "sleeve_alloy", "void_proxy"] {
+            assert_eq!(MaterialFamily::from_name(old), None, "{old}");
+        }
+    }
+
+    #[test]
+    fn family_tiles_vary_stay_seamless_and_are_deterministic() {
+        for name in [
+            "cast_iron",
+            "wired_glass",
+            "conduit_paint",
+            "rubber_gasket",
+            "oak_plank",
+            "brick",
+        ] {
+            let a = synthesize_seamless_material_tile(name, [0.3, 0.3, 0.3, 1.0], 128);
+            let b = synthesize_seamless_material_tile(name, [0.3, 0.3, 0.3, 1.0], 128);
+            assert_eq!(a.pixels, b.pixels, "{name} not deterministic");
+            let lum: Vec<f32> = a.pixels.iter().map(|p| f32::from(p[1])).collect();
+            let mean = lum.iter().sum::<f32>() / lum.len() as f32;
+            let sd = (lum.iter().map(|l| (l - mean) * (l - mean)).sum::<f32>() / lum.len() as f32)
+                .sqrt();
+            assert!(sd > 2.0, "{name} tile is nearly flat (sd {sd})");
+            // Seamless: the pattern at u = 1 (v = 1) equals the pattern at u = 0 (v = 0).
+            let fam = MaterialFamily::from_name(name).unwrap();
+            let seed = fnv1a32(name.as_bytes());
+            for k in 0..64 {
+                let t = k as f32 / 64.0;
+                for (a0, a1) in [((0.0, t), (1.0, t)), ((t, 0.0), (t, 1.0))] {
+                    let g0 = family_grain(fam, a0.0, a0.1, seed);
+                    let g1 = family_grain(fam, a1.0, a1.1, seed);
+                    assert!(
+                        (g0 - g1).abs() < 1e-4,
+                        "{name} not periodic at {a0:?}: {g0} vs {g1}"
+                    );
+                }
+            }
+        }
     }
 }

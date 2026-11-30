@@ -1,0 +1,1473 @@
+//! `armature.recipe.v0.1`: describe an asset in a JSON file instead of Rust.
+//!
+//! A recipe lists materials, parts built from kernel shapes (lathe, lathe shell, loft, sweep,
+//! each with optional rotational or translated copies), rest-space sockets, game/master detail
+//! tables, and an optional rigid rig (joints, hinge-style keyframed clips). The CLI accepts a
+//! recipe path anywhere it accepts a built-in fixture name. See `docs/recipes.md`.
+
+use armature_core::{Material, Mesh, Part, Role, Scene, Vec3};
+use armature_geometry::loft::{loft_solid, Section3D};
+use armature_geometry::socket::Socket;
+use armature_geometry::sweep::{
+    profile_beveled_rect, profile_rect, profile_rounded_rect, sweep_capped, sweep_closed_loop,
+};
+use armature_geometry::{lathe_shell, lathe_solid, merge_meshes, profile_circle, profile_ellipse};
+use armature_rig::{
+    enforce_quat_track_sign_continuity, quat_from_axis_angle, AnimationSet, ClipDef, ClipEvent,
+    JointChannel, JointDef, JointLimitsDeg, Quat, RigLimits, RigSpec, ScalePolicy, SceneBindings,
+    ValidatedRig, ANIMATION_SCHEMA_V01, RIG_SCHEMA_V01,
+};
+use armature_surface::json::{parse_json_bounded, JsonValue};
+use armature_surface::{scene_connectivity_fingerprint, scene_surface_fingerprint};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+pub const RECIPE_SCHEMA_V01: &str = "armature.recipe.v0.1";
+/// Largest recipe file accepted.
+pub const MAX_RECIPE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_COUNT: usize = 4096;
+
+type Obj = BTreeMap<String, JsonValue>;
+
+/// Everything the CLI needs from a rig-capable source.
+pub type RigBundle = (Scene, RigSpec, ValidatedRig, SceneBindings, AnimationSet);
+
+// ---------------------------------------------------------------------------------------------
+// Small JSON helpers with path-qualified errors and unknown-key rejection.
+
+fn obj<'a>(v: &'a JsonValue, at: &str) -> Result<&'a Obj, String> {
+    v.as_obj().map_err(|_| format!("{at}: expected an object"))
+}
+fn arr<'a>(v: &'a JsonValue, at: &str) -> Result<&'a [JsonValue], String> {
+    v.as_arr().map_err(|_| format!("{at}: expected an array"))
+}
+fn num(v: &JsonValue, at: &str) -> Result<f32, String> {
+    let x = v.as_f64().map_err(|_| format!("{at}: expected a number"))?;
+    if !x.is_finite() || x.abs() > 1.0e6 {
+        return Err(format!("{at}: number out of range"));
+    }
+    Ok(x as f32)
+}
+fn string(v: &JsonValue, at: &str) -> Result<String, String> {
+    Ok(v.as_str()
+        .map_err(|_| format!("{at}: expected a string"))?
+        .to_string())
+}
+fn vec3(v: &JsonValue, at: &str) -> Result<Vec3, String> {
+    let a = arr(v, at)?;
+    if a.len() != 3 {
+        return Err(format!("{at}: expected [x, y, z]"));
+    }
+    Ok([num(&a[0], at)?, num(&a[1], at)?, num(&a[2], at)?])
+}
+fn pair(v: &JsonValue, at: &str) -> Result<[f32; 2], String> {
+    let a = arr(v, at)?;
+    if a.len() != 2 {
+        return Err(format!("{at}: expected a pair [a, b]"));
+    }
+    Ok([num(&a[0], at)?, num(&a[1], at)?])
+}
+fn req<'a>(o: &'a Obj, key: &str, at: &str) -> Result<&'a JsonValue, String> {
+    o.get(key).ok_or_else(|| format!("{at}: missing '{key}'"))
+}
+fn check_keys(o: &Obj, allowed: &[&str], at: &str) -> Result<(), String> {
+    for k in o.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(format!(
+                "{at}: unknown key '{k}' (expected one of: {})",
+                allowed.join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+fn identifier(s: &str, at: &str) -> Result<(), String> {
+    if s.is_empty()
+        || s.len() > 128
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(format!(
+            "{at}: '{s}' must be 1-128 ASCII letters, digits, '_' or '-'"
+        ));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Typed recipe.
+
+/// A count that is either literal or a key into the active detail table (`game` or `master`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Count {
+    Lit(usize),
+    Key(String),
+}
+
+impl Count {
+    fn parse(v: &JsonValue, at: &str) -> Result<Self, String> {
+        if let Ok(s) = v.as_str() {
+            return Ok(Self::Key(s.to_string()));
+        }
+        let x = v
+            .as_f64()
+            .map_err(|_| format!("{at}: expected an integer or a detail key"))?;
+        if x.fract() != 0.0 || !(1.0..=MAX_COUNT as f64).contains(&x) {
+            return Err(format!("{at}: count must be an integer in 1..={MAX_COUNT}"));
+        }
+        Ok(Self::Lit(x as usize))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Profile {
+    Circle(f32, Count),
+    Ellipse([f32; 2], Count),
+    Rect([f32; 2]),
+    RoundedRect([f32; 3], Count),
+    BeveledRect([f32; 3]),
+    Points(Vec<[f32; 2]>),
+}
+
+/// A meridian station list item: an explicit `[s, r]` or an elliptical arc generator.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StationItem {
+    At([f32; 2]),
+    /// `s = centre - a cos t`, `r = b sin t`, `t` from `from_deg` to `to_deg` (0 = near pole).
+    Ellipse {
+        centre: f32,
+        radii: [f32; 2],
+        from_deg: f32,
+        to_deg: f32,
+        steps: Count,
+    },
+}
+
+/// A path item: an explicit point or an elliptical arc `c + a cos t u + b sin t v`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PathItem {
+    At(Vec3),
+    Arc {
+        centre: Vec3,
+        u: Vec3,
+        v: Vec3,
+        radii: [f32; 2],
+        from_deg: f32,
+        to_deg: f32,
+        steps: Count,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SectionSpec {
+    pub origin: Vec3,
+    pub normal: Vec3,
+    pub up: Vec3,
+    pub profile: Profile,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ShapeKind {
+    Lathe {
+        origin: Vec3,
+        axis: Vec3,
+        up: Vec3,
+        stations: Vec<StationItem>,
+        segments: Count,
+        subdivisions: Count,
+    },
+    LatheShell {
+        origin: Vec3,
+        axis: Vec3,
+        up: Vec3,
+        meridian: Vec<StationItem>,
+        wall: f32,
+        segments: Count,
+        steps: Count,
+    },
+    Loft {
+        sections: Vec<SectionSpec>,
+        subdivisions: Count,
+    },
+    Sweep {
+        path: Vec<PathItem>,
+        profile: Profile,
+        up: Vec3,
+        roll_deg: f32,
+        closed: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Copies {
+    /// `count` copies rotated about `axis` through `origin`, starting at `start_deg`.
+    Rotate {
+        origin: Vec3,
+        axis: Vec3,
+        count: usize,
+        start_deg: f32,
+        step_deg: f32,
+    },
+    /// One copy per offset.
+    Translate(Vec<Vec3>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shape {
+    pub kind: ShapeKind,
+    pub copies: Option<Copies>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PartSpec {
+    pub name: String,
+    pub material: usize,
+    pub role: Role,
+    pub attachment: String,
+    pub shapes: Vec<Shape>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrackSpec {
+    pub joint: String,
+    pub axis: Option<Vec3>,
+    /// `(frame, degrees)` keys for the rotation about `axis`.
+    pub angle_keys: Vec<(f32, f32)>,
+    /// `(frame, offset)` keys added to the joint's rest translation.
+    pub offset_keys: Vec<(f32, Vec3)>,
+    pub smooth: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClipSpec {
+    pub name: String,
+    pub fps: u32,
+    pub frames: u32,
+    pub looping: bool,
+    pub tracks: Vec<TrackSpec>,
+    pub events: Vec<ClipEvent>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct JointSpec {
+    pub name: String,
+    pub parent: Option<String>,
+    pub pivot: Vec3,
+    pub limits_deg: Option<JointLimitsDeg>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RigRecipe {
+    pub joints: Vec<JointSpec>,
+    pub allowed_overlaps: Vec<(String, String)>,
+    pub clips: Vec<ClipSpec>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Recipe {
+    pub name: String,
+    pub summary: String,
+    pub detail_game: BTreeMap<String, usize>,
+    pub detail_master: BTreeMap<String, usize>,
+    pub materials: Vec<Material>,
+    pub parts: Vec<PartSpec>,
+    pub sockets: Vec<Socket>,
+    pub rig: Option<RigRecipe>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Parsing.
+
+fn parse_profile(v: &JsonValue, at: &str) -> Result<Profile, String> {
+    let o = obj(v, at)?;
+    let seg = |o: &Obj, key: &str| -> Result<Count, String> {
+        o.get(key)
+            .map(|c| Count::parse(c, &format!("{at}.{key}")))
+            .unwrap_or_else(|| Err(format!("{at}: missing '{key}'")))
+    };
+    if let Some(r) = o.get("circle") {
+        check_keys(o, &["circle", "segments"], at)?;
+        return Ok(Profile::Circle(
+            num(r, &format!("{at}.circle"))?,
+            seg(o, "segments")?,
+        ));
+    }
+    if let Some(r) = o.get("ellipse") {
+        check_keys(o, &["ellipse", "segments"], at)?;
+        return Ok(Profile::Ellipse(
+            pair(r, &format!("{at}.ellipse"))?,
+            seg(o, "segments")?,
+        ));
+    }
+    if let Some(r) = o.get("rect") {
+        check_keys(o, &["rect"], at)?;
+        return Ok(Profile::Rect(pair(r, &format!("{at}.rect"))?));
+    }
+    let three = |r: &JsonValue, k: &str| -> Result<[f32; 3], String> {
+        let p = format!("{at}.{k}");
+        let a = arr(r, &p)?;
+        if a.len() != 3 {
+            return Err(format!("{p}: expected [width, height, size]"));
+        }
+        Ok([num(&a[0], &p)?, num(&a[1], &p)?, num(&a[2], &p)?])
+    };
+    if let Some(r) = o.get("rounded_rect") {
+        check_keys(o, &["rounded_rect", "corner_segments"], at)?;
+        return Ok(Profile::RoundedRect(
+            three(r, "rounded_rect")?,
+            seg(o, "corner_segments")?,
+        ));
+    }
+    if let Some(r) = o.get("beveled_rect") {
+        check_keys(o, &["beveled_rect"], at)?;
+        return Ok(Profile::BeveledRect(three(r, "beveled_rect")?));
+    }
+    if let Some(r) = o.get("points") {
+        check_keys(o, &["points"], at)?;
+        let pts = arr(r, &format!("{at}.points"))?
+            .iter()
+            .enumerate()
+            .map(|(i, p)| pair(p, &format!("{at}.points[{i}]")))
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(Profile::Points(pts));
+    }
+    Err(format!(
+        "{at}: profile must be one of circle, ellipse, rect, rounded_rect, beveled_rect, points"
+    ))
+}
+
+fn parse_stations(v: &JsonValue, at: &str) -> Result<Vec<StationItem>, String> {
+    arr(v, at)?
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let at = format!("{at}[{i}]");
+            if item.as_arr().is_ok() {
+                return Ok(StationItem::At(pair(item, &at)?));
+            }
+            let o = obj(item, &at)?;
+            check_keys(o, &["ellipse"], &at)?;
+            let e = obj(req(o, "ellipse", &at)?, &format!("{at}.ellipse"))?;
+            let at = format!("{at}.ellipse");
+            check_keys(e, &["centre", "radii", "from_deg", "to_deg", "steps"], &at)?;
+            Ok(StationItem::Ellipse {
+                centre: num(req(e, "centre", &at)?, &at)?,
+                radii: pair(req(e, "radii", &at)?, &at)?,
+                from_deg: num(req(e, "from_deg", &at)?, &at)?,
+                to_deg: num(req(e, "to_deg", &at)?, &at)?,
+                steps: Count::parse(req(e, "steps", &at)?, &format!("{at}.steps"))?,
+            })
+        })
+        .collect()
+}
+
+fn parse_path(v: &JsonValue, at: &str) -> Result<Vec<PathItem>, String> {
+    arr(v, at)?
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let at = format!("{at}[{i}]");
+            if item.as_arr().is_ok() {
+                return Ok(PathItem::At(vec3(item, &at)?));
+            }
+            let o = obj(item, &at)?;
+            check_keys(o, &["arc"], &at)?;
+            let a = obj(req(o, "arc", &at)?, &format!("{at}.arc"))?;
+            let at = format!("{at}.arc");
+            check_keys(
+                a,
+                &[
+                    "centre", "u", "v", "radius", "radii", "from_deg", "to_deg", "steps",
+                ],
+                &at,
+            )?;
+            let radii = match (a.get("radius"), a.get("radii")) {
+                (Some(r), None) => {
+                    let r = num(r, &at)?;
+                    [r, r]
+                }
+                (None, Some(r)) => pair(r, &at)?,
+                _ => return Err(format!("{at}: give exactly one of 'radius' or 'radii'")),
+            };
+            Ok(PathItem::Arc {
+                centre: vec3(req(a, "centre", &at)?, &at)?,
+                u: vec3(req(a, "u", &at)?, &at)?,
+                v: vec3(req(a, "v", &at)?, &at)?,
+                radii,
+                from_deg: num(req(a, "from_deg", &at)?, &at)?,
+                to_deg: num(req(a, "to_deg", &at)?, &at)?,
+                steps: Count::parse(req(a, "steps", &at)?, &format!("{at}.steps"))?,
+            })
+        })
+        .collect()
+}
+
+fn default_up(axis: Vec3) -> Vec3 {
+    // Any vector well away from the axis: +Z unless the axis is mostly vertical.
+    let l = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+    if l > 0.0 && (axis[2] / l).abs() > 0.9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 0.0, 1.0]
+    }
+}
+
+fn parse_shape(v: &JsonValue, at: &str) -> Result<Shape, String> {
+    let o = obj(v, at)?;
+    let kinds = ["lathe", "lathe_shell", "loft", "sweep"];
+    let present: Vec<&str> = kinds
+        .iter()
+        .copied()
+        .filter(|k| o.contains_key(*k))
+        .collect();
+    if present.len() != 1 {
+        return Err(format!(
+            "{at}: a shape needs exactly one of lathe, lathe_shell, loft, sweep"
+        ));
+    }
+    check_keys(o, &[present[0], "copies"], at)?;
+    let at_k = format!("{at}.{}", present[0]);
+    let b = obj(&o[present[0]], &at_k)?;
+    let at = at_k.as_str();
+    let count_or = |key: &str, default: usize| -> Result<Count, String> {
+        b.get(key)
+            .map(|c| Count::parse(c, &format!("{at}.{key}")))
+            .unwrap_or(Ok(Count::Lit(default)))
+    };
+    let kind = match present[0] {
+        "lathe" => {
+            check_keys(
+                b,
+                &[
+                    "origin",
+                    "axis",
+                    "up",
+                    "stations",
+                    "segments",
+                    "subdivisions",
+                ],
+                at,
+            )?;
+            let axis = vec3(req(b, "axis", at)?, at)?;
+            ShapeKind::Lathe {
+                origin: vec3(req(b, "origin", at)?, at)?,
+                up: b
+                    .get("up")
+                    .map(|u| vec3(u, at))
+                    .unwrap_or(Ok(default_up(axis)))?,
+                axis,
+                stations: parse_stations(req(b, "stations", at)?, &format!("{at}.stations"))?,
+                segments: Count::parse(req(b, "segments", at)?, &format!("{at}.segments"))?,
+                subdivisions: count_or("subdivisions", 1)?,
+            }
+        }
+        "lathe_shell" => {
+            check_keys(
+                b,
+                &[
+                    "origin", "axis", "up", "meridian", "wall", "segments", "steps",
+                ],
+                at,
+            )?;
+            let axis = vec3(req(b, "axis", at)?, at)?;
+            ShapeKind::LatheShell {
+                origin: vec3(req(b, "origin", at)?, at)?,
+                up: b
+                    .get("up")
+                    .map(|u| vec3(u, at))
+                    .unwrap_or(Ok(default_up(axis)))?,
+                axis,
+                meridian: parse_stations(req(b, "meridian", at)?, &format!("{at}.meridian"))?,
+                wall: num(req(b, "wall", at)?, &format!("{at}.wall"))?,
+                segments: Count::parse(req(b, "segments", at)?, &format!("{at}.segments"))?,
+                steps: count_or("steps", 1)?,
+            }
+        }
+        "loft" => {
+            check_keys(b, &["sections", "subdivisions"], at)?;
+            let sections = arr(req(b, "sections", at)?, &format!("{at}.sections"))?
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    let at = format!("{at}.sections[{i}]");
+                    let so = obj(s, &at)?;
+                    check_keys(so, &["origin", "normal", "up", "profile"], &at)?;
+                    let normal = vec3(req(so, "normal", &at)?, &at)?;
+                    Ok(SectionSpec {
+                        origin: vec3(req(so, "origin", &at)?, &at)?,
+                        up: so
+                            .get("up")
+                            .map(|u| vec3(u, &at))
+                            .unwrap_or(Ok(default_up(normal)))?,
+                        normal,
+                        profile: parse_profile(req(so, "profile", &at)?, &format!("{at}.profile"))?,
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            ShapeKind::Loft {
+                sections,
+                subdivisions: count_or("subdivisions", 1)?,
+            }
+        }
+        _ => {
+            check_keys(b, &["path", "profile", "up", "roll_deg", "closed"], at)?;
+            ShapeKind::Sweep {
+                path: parse_path(req(b, "path", at)?, &format!("{at}.path"))?,
+                profile: parse_profile(req(b, "profile", at)?, &format!("{at}.profile"))?,
+                up: vec3(req(b, "up", at)?, &format!("{at}.up"))?,
+                roll_deg: b.get("roll_deg").map(|r| num(r, at)).unwrap_or(Ok(0.0))?,
+                closed: b
+                    .get("closed")
+                    .map(|c| {
+                        c.as_bool()
+                            .map_err(|_| format!("{at}.closed: expected true/false"))
+                    })
+                    .unwrap_or(Ok(false))?,
+            }
+        }
+    };
+    let at_shape = at.rsplit_once('.').map(|x| x.0).unwrap_or(at);
+    let copies = match o.get("copies") {
+        None => None,
+        Some(c) => {
+            let at = format!("{at_shape}.copies");
+            let co = obj(c, &at)?;
+            if let Some(r) = co.get("rotate") {
+                check_keys(co, &["rotate"], &at)?;
+                let at = format!("{at}.rotate");
+                let ro = obj(r, &at)?;
+                check_keys(
+                    ro,
+                    &["origin", "axis", "count", "start_deg", "step_deg"],
+                    &at,
+                )?;
+                let count = match Count::parse(req(ro, "count", &at)?, &format!("{at}.count"))? {
+                    Count::Lit(n) if n <= 512 => n,
+                    _ => return Err(format!("{at}.count: expected an integer in 1..=512")),
+                };
+                Some(Copies::Rotate {
+                    origin: ro
+                        .get("origin")
+                        .map(|v| vec3(v, &at))
+                        .unwrap_or(Ok([0.0; 3]))?,
+                    axis: vec3(req(ro, "axis", &at)?, &at)?,
+                    count,
+                    start_deg: ro
+                        .get("start_deg")
+                        .map(|v| num(v, &at))
+                        .unwrap_or(Ok(0.0))?,
+                    step_deg: ro
+                        .get("step_deg")
+                        .map(|v| num(v, &at))
+                        .unwrap_or(Ok(360.0 / count as f32))?,
+                })
+            } else if let Some(t) = co.get("translate") {
+                check_keys(co, &["translate"], &at)?;
+                let offs = arr(t, &format!("{at}.translate"))?
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| vec3(v, &format!("{at}.translate[{i}]")))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if offs.is_empty() || offs.len() > 512 {
+                    return Err(format!("{at}.translate: expected 1..=512 offsets"));
+                }
+                Some(Copies::Translate(offs))
+            } else {
+                return Err(format!("{at}: expected 'rotate' or 'translate'"));
+            }
+        }
+    };
+    Ok(Shape { kind, copies })
+}
+
+fn parse_detail(v: Option<&JsonValue>, which: &str) -> Result<BTreeMap<String, usize>, String> {
+    let mut out = BTreeMap::new();
+    let Some(v) = v else { return Ok(out) };
+    let at = format!("detail.{which}");
+    for (k, c) in obj(v, &at)? {
+        identifier(k, &at)?;
+        match Count::parse(c, &format!("{at}.{k}"))? {
+            Count::Lit(n) => {
+                out.insert(k.clone(), n);
+            }
+            Count::Key(_) => return Err(format!("{at}.{k}: detail values must be integers")),
+        }
+    }
+    Ok(out)
+}
+
+fn parse_rig(v: &JsonValue) -> Result<RigRecipe, String> {
+    let at = "rig";
+    let o = obj(v, at)?;
+    check_keys(o, &["joints", "allowed_overlaps", "clips"], at)?;
+    let joints = arr(req(o, "joints", at)?, "rig.joints")?
+        .iter()
+        .enumerate()
+        .map(|(i, j)| {
+            let at = format!("rig.joints[{i}]");
+            let jo = obj(j, &at)?;
+            check_keys(jo, &["name", "parent", "pivot", "limits_deg"], &at)?;
+            let name = string(req(jo, "name", &at)?, &at)?;
+            identifier(&name, &at)?;
+            let limits_deg = match jo.get("limits_deg") {
+                None => None,
+                Some(l) => {
+                    let at = format!("{at}.limits_deg");
+                    let lo = obj(l, &at)?;
+                    check_keys(lo, &["yaw", "pitch", "roll"], &at)?;
+                    let g = |k: &str| lo.get(k).map(|v| pair(v, &at)).unwrap_or(Ok([0.0, 0.0]));
+                    Some(JointLimitsDeg {
+                        yaw_deg: g("yaw")?,
+                        pitch_deg: g("pitch")?,
+                        roll_deg: g("roll")?,
+                    })
+                }
+            };
+            Ok(JointSpec {
+                name,
+                parent: jo.get("parent").map(|p| string(p, &at)).transpose()?,
+                pivot: vec3(req(jo, "pivot", &at)?, &at)?,
+                limits_deg,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let allowed_overlaps = match o.get("allowed_overlaps") {
+        None => Vec::new(),
+        Some(a) => arr(a, "rig.allowed_overlaps")?
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let at = format!("rig.allowed_overlaps[{i}]");
+                let pa = arr(p, &at)?;
+                if pa.len() != 2 {
+                    return Err(format!("{at}: expected [part_a, part_b]"));
+                }
+                let (a, b) = (string(&pa[0], &at)?, string(&pa[1], &at)?);
+                Ok(if a <= b { (a, b) } else { (b, a) })
+            })
+            .collect::<Result<Vec<_>, String>>()?,
+    };
+    let clips = arr(req(o, "clips", at)?, "rig.clips")?
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let at = format!("rig.clips[{i}]");
+            let co = obj(c, &at)?;
+            check_keys(
+                co,
+                &["name", "fps", "frames", "looping", "tracks", "events"],
+                &at,
+            )?;
+            let name = string(req(co, "name", &at)?, &at)?;
+            let int = |k: &str| -> Result<u32, String> {
+                match Count::parse(req(co, k, &at)?, &format!("{at}.{k}"))? {
+                    Count::Lit(n) => Ok(n as u32),
+                    Count::Key(_) => Err(format!("{at}.{k}: expected an integer")),
+                }
+            };
+            let tracks = arr(req(co, "tracks", &at)?, &format!("{at}.tracks"))?
+                .iter()
+                .enumerate()
+                .map(|(t, tr)| {
+                    let at = format!("{at}.tracks[{t}]");
+                    let to = obj(tr, &at)?;
+                    check_keys(to, &["joint", "axis", "keys", "offset_keys", "ease"], &at)?;
+                    let keys = |k: &str| -> Result<Vec<(f32, JsonValue)>, String> {
+                        match to.get(k) {
+                            None => Ok(Vec::new()),
+                            Some(v) => arr(v, &format!("{at}.{k}"))?
+                                .iter()
+                                .enumerate()
+                                .map(|(n, kv)| {
+                                    let at = format!("{at}.{k}[{n}]");
+                                    let ka = arr(kv, &at)?;
+                                    if ka.len() != 2 {
+                                        return Err(format!("{at}: expected [frame, value]"));
+                                    }
+                                    Ok((num(&ka[0], &at)?, ka[1].clone()))
+                                })
+                                .collect(),
+                        }
+                    };
+                    let angle_keys = keys("keys")?
+                        .into_iter()
+                        .map(|(f, v)| Ok((f, num(&v, &format!("{at}.keys"))?)))
+                        .collect::<Result<Vec<_>, String>>()?;
+                    let offset_keys = keys("offset_keys")?
+                        .into_iter()
+                        .map(|(f, v)| Ok((f, vec3(&v, &format!("{at}.offset_keys"))?)))
+                        .collect::<Result<Vec<_>, String>>()?;
+                    let axis = to.get("axis").map(|a| vec3(a, &at)).transpose()?;
+                    if angle_keys.is_empty() && offset_keys.is_empty() {
+                        return Err(format!("{at}: needs 'keys' (with 'axis') or 'offset_keys'"));
+                    }
+                    if !angle_keys.is_empty() && axis.is_none() {
+                        return Err(format!("{at}: rotation 'keys' need an 'axis'"));
+                    }
+                    for ks in [
+                        angle_keys.iter().map(|k| k.0).collect::<Vec<_>>(),
+                        offset_keys.iter().map(|k| k.0).collect(),
+                    ] {
+                        if ks.windows(2).any(|w| w[1] <= w[0]) {
+                            return Err(format!("{at}: key frames must strictly increase"));
+                        }
+                    }
+                    let smooth = match to.get("ease").map(|e| string(e, &at)).transpose()? {
+                        None => true,
+                        Some(e) if e == "smooth" => true,
+                        Some(e) if e == "linear" => false,
+                        Some(e) => return Err(format!("{at}.ease: '{e}' is not smooth or linear")),
+                    };
+                    Ok(TrackSpec {
+                        joint: string(req(to, "joint", &at)?, &at)?,
+                        axis,
+                        angle_keys,
+                        offset_keys,
+                        smooth,
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            let fps = int("fps")?;
+            let events = match co.get("events") {
+                None => Vec::new(),
+                Some(e) => arr(e, &format!("{at}.events"))?
+                    .iter()
+                    .enumerate()
+                    .map(|(n, ev)| {
+                        let at = format!("{at}.events[{n}]");
+                        let eo = obj(ev, &at)?;
+                        check_keys(eo, &["frame", "name", "note"], &at)?;
+                        let f = num(req(eo, "frame", &at)?, &format!("{at}.frame"))?;
+                        if f.fract() != 0.0 || f < 0.0 {
+                            return Err(format!("{at}.frame: expected a whole frame number"));
+                        }
+                        let frame = f as u32;
+                        Ok(ClipEvent {
+                            frame,
+                            time_sec: frame as f32 / fps.max(1) as f32,
+                            name: string(req(eo, "name", &at)?, &at)?,
+                            note: eo
+                                .get("note")
+                                .map(|n| string(n, &at))
+                                .unwrap_or(Ok(String::new()))?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, String>>()?,
+            };
+            Ok(ClipSpec {
+                name,
+                fps,
+                frames: int("frames")?,
+                looping: co
+                    .get("looping")
+                    .map(|l| {
+                        l.as_bool()
+                            .map_err(|_| format!("{at}.looping: expected true/false"))
+                    })
+                    .unwrap_or(Ok(false))?,
+                tracks,
+                events,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(RigRecipe {
+        joints,
+        allowed_overlaps,
+        clips,
+    })
+}
+
+impl Recipe {
+    /// Parse and check a recipe document (structure, names and references; geometry is
+    /// checked when it is built).
+    pub fn from_json_str(src: &str) -> Result<Self, String> {
+        let doc = parse_json_bounded(src)?;
+        let o = obj(&doc, "recipe")?;
+        check_keys(
+            o,
+            &[
+                "schema",
+                "name",
+                "summary",
+                "detail",
+                "materials",
+                "parts",
+                "sockets",
+                "rig",
+            ],
+            "recipe",
+        )?;
+        let schema = string(req(o, "schema", "recipe")?, "recipe.schema")?;
+        if schema != RECIPE_SCHEMA_V01 {
+            return Err(format!(
+                "recipe.schema: expected '{RECIPE_SCHEMA_V01}', found '{schema}'"
+            ));
+        }
+        let name = string(req(o, "name", "recipe")?, "recipe.name")?;
+        identifier(&name, "recipe.name")?;
+        let summary = o
+            .get("summary")
+            .map(|s| string(s, "recipe.summary"))
+            .unwrap_or(Ok(String::new()))?;
+        let (detail_game, detail_master) = match o.get("detail") {
+            None => (BTreeMap::new(), BTreeMap::new()),
+            Some(d) => {
+                let dobj = obj(d, "detail")?;
+                check_keys(dobj, &["game", "master"], "detail")?;
+                let g = parse_detail(dobj.get("game"), "game")?;
+                let m = parse_detail(dobj.get("master"), "master")?;
+                if g.keys().ne(m.keys()) {
+                    return Err("detail: 'game' and 'master' must define the same keys".into());
+                }
+                (g, m)
+            }
+        };
+
+        let mut materials = Vec::new();
+        let mut mat_index = BTreeMap::new();
+        for (i, m) in arr(req(o, "materials", "recipe")?, "materials")?
+            .iter()
+            .enumerate()
+        {
+            let at = format!("materials[{i}]");
+            let mo = obj(m, &at)?;
+            check_keys(mo, &["name", "base_color", "metallic", "roughness"], &at)?;
+            let mname = string(req(mo, "name", &at)?, &at)?;
+            identifier(&mname, &at)?;
+            let bc = arr(req(mo, "base_color", &at)?, &format!("{at}.base_color"))?;
+            if bc.len() != 3 && bc.len() != 4 {
+                return Err(format!(
+                    "{at}.base_color: expected [r, g, b] or [r, g, b, a]"
+                ));
+            }
+            let mut base_color = [1.0f32; 4];
+            for (k, c) in bc.iter().enumerate() {
+                base_color[k] = num(c, &format!("{at}.base_color"))?;
+            }
+            let unit = |k: &str, d: f32| -> Result<f32, String> {
+                mo.get(k)
+                    .map(|v| num(v, &format!("{at}.{k}")))
+                    .unwrap_or(Ok(d))
+            };
+            mat_index.insert(mname.clone(), materials.len());
+            materials.push(Material {
+                name: mname,
+                base_color,
+                metallic: unit("metallic", 0.0)?,
+                roughness: unit("roughness", 0.8)?,
+            });
+        }
+        if materials.is_empty() {
+            return Err("materials: at least one material is required".into());
+        }
+
+        let mut parts = Vec::new();
+        for (i, p) in arr(req(o, "parts", "recipe")?, "parts")?.iter().enumerate() {
+            let at = format!("parts[{i}]");
+            let po = obj(p, &at)?;
+            check_keys(
+                po,
+                &["name", "material", "role", "attachment", "shapes"],
+                &at,
+            )?;
+            let pname = string(req(po, "name", &at)?, &at)?;
+            identifier(&pname, &at)?;
+            let mref = string(req(po, "material", &at)?, &at)?;
+            let material = *mat_index
+                .get(&mref)
+                .ok_or_else(|| format!("{at}.material: no material named '{mref}'"))?;
+            let role = match po
+                .get("role")
+                .map(|r| string(r, &at))
+                .transpose()?
+                .as_deref()
+            {
+                None | Some("surface") => Role::Surface,
+                Some("shader_proxy") => Role::ShaderProxy,
+                Some(r) => return Err(format!("{at}.role: '{r}' is not surface or shader_proxy")),
+            };
+            let attachment = po
+                .get("attachment")
+                .map(|a| string(a, &at))
+                .unwrap_or(Ok("root".to_string()))?;
+            identifier(&attachment, &format!("{at}.attachment"))?;
+            let shapes = arr(req(po, "shapes", &at)?, &format!("{at}.shapes"))?
+                .iter()
+                .enumerate()
+                .map(|(k, s)| parse_shape(s, &format!("{at}.shapes[{k}]")))
+                .collect::<Result<Vec<_>, _>>()?;
+            if shapes.is_empty() {
+                return Err(format!("{at}.shapes: at least one shape is required"));
+            }
+            parts.push(PartSpec {
+                name: pname,
+                material,
+                role,
+                attachment,
+                shapes,
+            });
+        }
+        if parts.is_empty() {
+            return Err("parts: at least one part is required".into());
+        }
+
+        let mut sockets = Vec::new();
+        if let Some(s) = o.get("sockets") {
+            for (i, sv) in arr(s, "sockets")?.iter().enumerate() {
+                let at = format!("sockets[{i}]");
+                let so = obj(sv, &at)?;
+                check_keys(
+                    so,
+                    &[
+                        "name",
+                        "attachment",
+                        "position",
+                        "forward",
+                        "left",
+                        "up",
+                        "description",
+                    ],
+                    &at,
+                )?;
+                let sock = Socket {
+                    name: string(req(so, "name", &at)?, &at)?,
+                    attachment: so
+                        .get("attachment")
+                        .map(|a| string(a, &at))
+                        .unwrap_or(Ok("root".to_string()))?,
+                    position: vec3(req(so, "position", &at)?, &at)?,
+                    forward: so
+                        .get("forward")
+                        .map(|v| vec3(v, &at))
+                        .unwrap_or(Ok([1.0, 0.0, 0.0]))?,
+                    left: so
+                        .get("left")
+                        .map(|v| vec3(v, &at))
+                        .unwrap_or(Ok([0.0, 1.0, 0.0]))?,
+                    up: so
+                        .get("up")
+                        .map(|v| vec3(v, &at))
+                        .unwrap_or(Ok([0.0, 0.0, 1.0]))?,
+                    description: so
+                        .get("description")
+                        .map(|d| string(d, &at))
+                        .unwrap_or(Ok(String::new()))?,
+                };
+                sock.validate().map_err(|e| format!("{at}: {e}"))?;
+                sockets.push(sock);
+            }
+        }
+        let rig = o.get("rig").map(parse_rig).transpose()?;
+        let r = Self {
+            name,
+            summary,
+            detail_game,
+            detail_master,
+            materials,
+            parts,
+            sockets,
+            rig,
+        };
+        r.check_detail_keys()?;
+        Ok(r)
+    }
+
+    /// Read and parse a recipe file (at most 4 MiB).
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if meta.len() > MAX_RECIPE_BYTES {
+            return Err(format!(
+                "{}: recipe larger than {MAX_RECIPE_BYTES} bytes",
+                path.display()
+            ));
+        }
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Self::from_json_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    fn check_detail_keys(&self) -> Result<(), String> {
+        let mut used = BTreeSet::new();
+        let mut note = |c: &Count| {
+            if let Count::Key(k) = c {
+                used.insert(k.clone());
+            }
+        };
+        let note_profile = |p: &Profile, note: &mut dyn FnMut(&Count)| match p {
+            Profile::Circle(_, c) | Profile::Ellipse(_, c) | Profile::RoundedRect(_, c) => note(c),
+            _ => {}
+        };
+        for p in &self.parts {
+            for s in &p.shapes {
+                match &s.kind {
+                    ShapeKind::Lathe {
+                        stations,
+                        segments,
+                        subdivisions,
+                        ..
+                    } => {
+                        note(segments);
+                        note(subdivisions);
+                        for st in stations {
+                            if let StationItem::Ellipse { steps, .. } = st {
+                                note(steps);
+                            }
+                        }
+                    }
+                    ShapeKind::LatheShell {
+                        meridian,
+                        segments,
+                        steps,
+                        ..
+                    } => {
+                        note(segments);
+                        note(steps);
+                        for st in meridian {
+                            if let StationItem::Ellipse { steps, .. } = st {
+                                note(steps);
+                            }
+                        }
+                    }
+                    ShapeKind::Loft {
+                        sections,
+                        subdivisions,
+                    } => {
+                        note(subdivisions);
+                        for sec in sections {
+                            note_profile(&sec.profile, &mut note);
+                        }
+                    }
+                    ShapeKind::Sweep { path, profile, .. } => {
+                        note_profile(profile, &mut note);
+                        for it in path {
+                            if let PathItem::Arc { steps, .. } = it {
+                                note(steps);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for k in used {
+            if !self.detail_game.contains_key(&k) {
+                return Err(format!(
+                    "detail key '{k}' is used but not defined in detail.game/master"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Building.
+
+    fn count(&self, c: &Count, master: bool) -> usize {
+        match c {
+            Count::Lit(n) => *n,
+            Count::Key(k) => {
+                let t = if master {
+                    &self.detail_master
+                } else {
+                    &self.detail_game
+                };
+                t[k] // checked at parse time
+            }
+        }
+    }
+
+    fn profile(&self, p: &Profile, master: bool) -> Result<Vec<[f32; 2]>, String> {
+        match p {
+            Profile::Circle(r, c) => profile_circle(*r, self.count(c, master)),
+            Profile::Ellipse([rx, ry], c) => profile_ellipse(*rx, *ry, self.count(c, master)),
+            Profile::Rect([w, h]) => profile_rect(*w, *h),
+            Profile::RoundedRect([w, h, r], c) => {
+                profile_rounded_rect(*w, *h, *r, self.count(c, master))
+            }
+            Profile::BeveledRect([w, h, c]) => profile_beveled_rect(*w, *h, *c),
+            Profile::Points(p) => Ok(p.clone()),
+        }
+    }
+
+    fn stations(&self, items: &[StationItem], master: bool) -> Vec<[f32; 2]> {
+        let mut out: Vec<[f32; 2]> = Vec::new();
+        let mut push = |p: [f32; 2]| {
+            if out.last().map_or(true, |q| {
+                (q[0] - p[0]).abs() > 1e-6 || (q[1] - p[1]).abs() > 1e-6
+            }) {
+                out.push(p);
+            }
+        };
+        for it in items {
+            match it {
+                StationItem::At(p) => push(*p),
+                StationItem::Ellipse {
+                    centre,
+                    radii: [a, b],
+                    from_deg,
+                    to_deg,
+                    steps,
+                } => {
+                    let n = self.count(steps, master);
+                    for i in 0..=n {
+                        let t = (from_deg + (to_deg - from_deg) * i as f32 / n as f32).to_radians();
+                        push([centre - a * t.cos(), b * t.sin()]);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn path(&self, items: &[PathItem], master: bool) -> Vec<Vec3> {
+        let mut out: Vec<Vec3> = Vec::new();
+        let mut push = |p: Vec3| {
+            if out.last().map_or(true, |q| {
+                (q[0] - p[0]).abs() + (q[1] - p[1]).abs() + (q[2] - p[2]).abs() > 1e-5
+            }) {
+                out.push(p);
+            }
+        };
+        for it in items {
+            match it {
+                PathItem::At(p) => push(*p),
+                PathItem::Arc {
+                    centre,
+                    u,
+                    v,
+                    radii: [a, b],
+                    from_deg,
+                    to_deg,
+                    steps,
+                } => {
+                    let n = self.count(steps, master);
+                    for i in 0..=n {
+                        let t = (from_deg + (to_deg - from_deg) * i as f32 / n as f32).to_radians();
+                        let (c, s) = (a * t.cos(), b * t.sin());
+                        push([
+                            centre[0] + c * u[0] + s * v[0],
+                            centre[1] + c * u[1] + s * v[1],
+                            centre[2] + c * u[2] + s * v[2],
+                        ]);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn build_shape(&self, shape: &Shape, master: bool) -> Result<Vec<Mesh>, String> {
+        let mesh = match &shape.kind {
+            ShapeKind::Lathe {
+                origin,
+                axis,
+                up,
+                stations,
+                segments,
+                subdivisions,
+            } => lathe_solid(
+                *origin,
+                *axis,
+                *up,
+                &self.stations(stations, master),
+                self.count(segments, master),
+                self.count(subdivisions, master),
+            )?,
+            ShapeKind::LatheShell {
+                origin,
+                axis,
+                up,
+                meridian,
+                wall,
+                segments,
+                steps,
+            } => lathe_shell(
+                *origin,
+                *axis,
+                *up,
+                &self.stations(meridian, master),
+                *wall,
+                self.count(segments, master),
+                self.count(steps, master),
+            )?,
+            ShapeKind::Loft {
+                sections,
+                subdivisions,
+            } => {
+                let secs = sections
+                    .iter()
+                    .map(|s| {
+                        Section3D::new(s.origin, s.normal, s.up, self.profile(&s.profile, master)?)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                loft_solid(&secs, self.count(subdivisions, master))?
+            }
+            ShapeKind::Sweep {
+                path,
+                profile,
+                up,
+                roll_deg,
+                closed,
+            } => {
+                let mut pts = self.path(path, master);
+                let prof = self.profile(profile, master)?;
+                if *closed {
+                    // A full-circle arc repeats its start point; a closed loop lists it once.
+                    if pts.len() > 3 {
+                        let (a, b) = (pts[0], pts[pts.len() - 1]);
+                        if (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs() < 1e-4 {
+                            pts.pop();
+                        }
+                    }
+                    sweep_closed_loop(&pts, &prof, *up, roll_deg.to_radians())?
+                } else {
+                    sweep_capped(&pts, &prof, *up, roll_deg.to_radians())?
+                }
+            }
+        };
+        Ok(match &shape.copies {
+            None => vec![mesh],
+            Some(Copies::Translate(offs)) => offs
+                .iter()
+                .map(|o| Mesh {
+                    positions: mesh
+                        .positions
+                        .iter()
+                        .map(|p| [p[0] + o[0], p[1] + o[1], p[2] + o[2]])
+                        .collect(),
+                    triangles: mesh.triangles.clone(),
+                })
+                .collect(),
+            Some(Copies::Rotate {
+                origin,
+                axis,
+                count,
+                start_deg,
+                step_deg,
+            }) => {
+                let mut out = Vec::with_capacity(*count);
+                for k in 0..*count {
+                    let q = quat_from_axis_angle(
+                        *axis,
+                        (start_deg + step_deg * k as f32).to_radians(),
+                    )?;
+                    out.push(Mesh {
+                        positions: mesh
+                            .positions
+                            .iter()
+                            .map(|p| {
+                                let r = armature_rig::quat_rotate_vec3(
+                                    q,
+                                    [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]],
+                                );
+                                [r[0] + origin[0], r[1] + origin[1], r[2] + origin[2]]
+                            })
+                            .collect(),
+                        triangles: mesh.triangles.clone(),
+                    });
+                }
+                out
+            }
+        })
+    }
+
+    /// Build the scene at game (`master = false`) or master detail.
+    pub fn build_scene(&self, master: bool) -> Result<Scene, String> {
+        let mut parts = Vec::with_capacity(self.parts.len());
+        for p in &self.parts {
+            let mut meshes = Vec::new();
+            for (i, s) in p.shapes.iter().enumerate() {
+                meshes.extend(
+                    self.build_shape(s, master)
+                        .map_err(|e| format!("part '{}' shape {i}: {e}", p.name))?,
+                );
+            }
+            let mesh = if meshes.len() == 1 {
+                meshes.pop().unwrap()
+            } else {
+                merge_meshes(&meshes).map_err(|e| format!("part '{}': {e}", p.name))?
+            };
+            parts.push(Part {
+                name: p.name.clone(),
+                material: p.material,
+                role: p.role,
+                attachment: Some(p.attachment.clone()),
+                mesh,
+            });
+        }
+        Ok(Scene {
+            materials: self.materials.clone(),
+            parts,
+        })
+    }
+
+    pub fn sockets(&self) -> Vec<Socket> {
+        self.sockets.clone()
+    }
+
+    /// Build the rigid rig bundle (game scene, rig, bindings, sampled clips).
+    pub fn rig_bundle(&self, limits: RigLimits) -> Result<RigBundle, String> {
+        let rig = self.rig.as_ref().ok_or_else(|| {
+            format!(
+                "recipe '{}' has no 'rig' section; add joints and clips to rig it",
+                self.name
+            )
+        })?;
+        let scene = self.build_scene(false)?;
+        let mut index = BTreeMap::new();
+        let mut joints = Vec::with_capacity(rig.joints.len());
+        for (i, j) in rig.joints.iter().enumerate() {
+            if index.insert(j.name.clone(), i).is_some() {
+                return Err(format!("rig.joints: duplicate joint '{}'", j.name));
+            }
+            let (parent, base) = match &j.parent {
+                None => (None, [0.0; 3]),
+                Some(p) => {
+                    let &pi = index.get(p).ok_or_else(|| {
+                        format!(
+                            "rig.joints: '{}' names parent '{p}', which must be listed before it",
+                            j.name
+                        )
+                    })?;
+                    (Some(pi), rig.joints[pi].pivot)
+                }
+            };
+            joints.push(JointDef {
+                name: j.name.clone(),
+                parent,
+                rest_local_translation: [
+                    j.pivot[0] - base[0],
+                    j.pivot[1] - base[1],
+                    j.pivot[2] - base[2],
+                ],
+                rest_local_rotation: [0.0, 0.0, 0.0, 1.0],
+                rest_local_scale: 1.0,
+                limits_deg: j.limits_deg,
+                pivot_source: format!("recipe:{}", self.name),
+            });
+        }
+        let mut spec = RigSpec {
+            schema: RIG_SCHEMA_V01.into(),
+            fixture_name: self.name.clone(),
+            scale_policy: ScalePolicy::UnitOnly,
+            mesh_node_origin: [0.0, 0.0, 0.0],
+            surface_topology_fingerprint: scene_surface_fingerprint(&scene),
+            connectivity_fingerprint: scene_connectivity_fingerprint(&scene),
+            joints,
+            sockets: Vec::new(),
+            part_joint_overrides: BTreeMap::new(),
+            allowed_overlap_pairs: rig.allowed_overlaps.clone(),
+        };
+        spec.attach_world_sockets(&self.sockets, limits)?;
+        let vrig = spec.validate(limits)?;
+        let bindings = SceneBindings::from_rigid_scene(&scene, &vrig)?;
+        bindings.validate(&scene, &vrig, limits)?;
+
+        let mut clips = Vec::with_capacity(rig.clips.len());
+        for c in &rig.clips {
+            clips.push(self.sample_clip(c, &spec, &index)?);
+        }
+        let anims = AnimationSet {
+            schema: ANIMATION_SCHEMA_V01.into(),
+            fixture_name: self.name.clone(),
+            rig_fingerprint: vrig.rig_fingerprint.clone(),
+            clips,
+        };
+        anims.validate(&vrig, limits)?;
+        Ok((scene, spec, vrig, bindings, anims))
+    }
+
+    fn sample_clip(
+        &self,
+        c: &ClipSpec,
+        spec: &RigSpec,
+        index: &BTreeMap<String, usize>,
+    ) -> Result<ClipDef, String> {
+        let at = format!("rig clip '{}'", c.name);
+        if c.fps == 0 || c.frames < 2 {
+            return Err(format!("{at}: needs fps >= 1 and frames >= 2"));
+        }
+        let mut channels = Vec::with_capacity(c.tracks.len());
+        let mut seen = BTreeSet::new();
+        for t in &c.tracks {
+            let &ji = index
+                .get(&t.joint)
+                .ok_or_else(|| format!("{at}: no joint named '{}'", t.joint))?;
+            if !seen.insert(ji) {
+                return Err(format!("{at}: joint '{}' has more than one track", t.joint));
+            }
+            let n = c.frames as usize;
+            let times: Vec<f32> = (0..n).map(|f| f as f32 / c.fps as f32).collect();
+            let rest = spec.joints[ji].rest_local_translation;
+            let rotations = if t.angle_keys.is_empty() {
+                None
+            } else {
+                let axis = t.axis.unwrap();
+                let mut q: Vec<Quat> = (0..n)
+                    .map(|f| {
+                        quat_from_axis_angle(
+                            axis,
+                            interp(&t.angle_keys, f as f32, t.smooth, |a, b, s| a + s * (b - a))
+                                .to_radians(),
+                        )
+                    })
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| format!("{at}: {e}"))?;
+                enforce_quat_track_sign_continuity(&mut q);
+                Some(q)
+            };
+            let translations = if t.offset_keys.is_empty() {
+                None
+            } else {
+                Some(
+                    (0..n)
+                        .map(|f| {
+                            let o = interp(&t.offset_keys, f as f32, t.smooth, |a, b, s| {
+                                [
+                                    a[0] + s * (b[0] - a[0]),
+                                    a[1] + s * (b[1] - a[1]),
+                                    a[2] + s * (b[2] - a[2]),
+                                ]
+                            });
+                            [rest[0] + o[0], rest[1] + o[1], rest[2] + o[2]]
+                        })
+                        .collect(),
+                )
+            };
+            channels.push(JointChannel {
+                joint_index: ji,
+                joint_name: t.joint.clone(),
+                times_sec: times,
+                translations,
+                rotations,
+            });
+        }
+        channels.sort_by_key(|ch| ch.joint_index);
+        Ok(ClipDef {
+            name: c.name.clone(),
+            fps: c.fps,
+            sample_count: c.frames,
+            looping: c.looping,
+            channels,
+            events: c.events.clone(),
+        })
+    }
+}
+
+/// Piecewise interpolation over `(frame, value)` keys, held flat outside the key range.
+fn interp<T: Copy>(keys: &[(f32, T)], f: f32, smooth: bool, lerp: impl Fn(T, T, f32) -> T) -> T {
+    if f <= keys[0].0 {
+        return keys[0].1;
+    }
+    for w in keys.windows(2) {
+        let ((f0, a), (f1, b)) = (w[0], w[1]);
+        if f <= f1 {
+            let t = (f - f0) / (f1 - f0);
+            let s = if smooth { t * t * (3.0 - 2.0 * t) } else { t };
+            return lerp(a, b, s);
+        }
+    }
+    keys[keys.len() - 1].1
+}
+
+#[cfg(test)]
+mod tests;

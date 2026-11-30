@@ -14,6 +14,7 @@
 pub mod cuirass;
 pub mod fixtures;
 pub mod helmet;
+pub mod lathe;
 pub mod loft;
 pub mod recess;
 pub mod shell;
@@ -25,6 +26,9 @@ pub mod vec;
 pub use cuirass::{closed_grid, cuirass, cuirass_sockets};
 pub use fixtures::{fixture_names_csv, lookup_fixture, FixtureDescriptor, FIXTURES};
 pub use helmet::{helmet, helmet_sockets, helmet_with_cuirass};
+pub use lathe::{lathe_shell, lathe_solid};
+pub use sweep::{profile_circle, profile_ellipse};
+pub use validate::merge_meshes;
 
 #[cfg(test)]
 mod tests {

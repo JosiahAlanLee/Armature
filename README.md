@@ -24,7 +24,16 @@ cargo build --workspace --release --locked --offline
 ./target/release/armature check-motion helmet_cuirass out/djinn-motion --rig out/djinn-rig
 ```
 
-Fixtures are constructed procedurally in memory (arbitrary GLB import is not yet implemented). Untextured `build` preserves Wave 1–3 per-target GLB byte identity; `--surface <dir>` opts into `POSITION`/`NORMAL`/`TANGENT`/`TEXCOORD_0` and embedded `image/png` BaseColor/Normal/ORM maps; `animate` opts into glTF 2.0 `skins`, `JOINTS_0`/`WEIGHTS_0`, and `animations` (`256 MiB` default surface/rig working budget via `--max-memory-mib`).
+Your own assets: write an `armature.recipe.v0.1` JSON file and pass its path wherever a command takes `<fixture>` ([recipe guide](docs/recipes.md)). Two examples ship in `examples/recipes/`: a caged bulkhead wall lamp, and a rigged wall throw switch that runs through `rig`, `animate` and `check-motion`:
+
+```sh
+./target/release/armature build examples/recipes/cage_lamp.json out/lamp.glb --metres
+./target/release/armature rig examples/recipes/lever_switch.json out/switch-rig
+./target/release/armature check-motion examples/recipes/lever_switch.json out/switch-motion --rig out/switch-rig
+./target/release/armature animate examples/recipes/lever_switch.json out/switch.glb --rig out/switch-rig --metres
+```
+
+Built-in fixtures are constructed procedurally in memory (arbitrary GLB import is not yet implemented). GLBs are written in map units (32 u = 1 m); `--metres` on `build` and `animate` wraps the scene in one scaled node for glTF tools that expect metres. Untextured `build` preserves Wave 1–3 per-target GLB byte identity; `--surface <dir>` opts into `POSITION`/`NORMAL`/`TANGENT`/`TEXCOORD_0` and embedded `image/png` BaseColor/Normal/ORM maps; `animate` opts into glTF 2.0 `skins`, `JOINTS_0`/`WEIGHTS_0`, and `animations` (`256 MiB` default surface/rig working budget via `--max-memory-mib`).
 
 - [Scene contract v0.1](docs/scene-contract.md)
 - [Original renderer handoff (R1)](docs/renderer-handoff.md)
@@ -33,6 +42,7 @@ Fixtures are constructed procedurally in memory (arbitrary GLB import is not yet
 - [Wave 3 geometry implementation brief](docs/wave3-geometry-brief.md) & [Wave 3 report](docs/geometry-wave3.md)
 - [Wave 4 surface implementation brief](docs/wave4-surface-brief.md) & [Wave 4 report](docs/surface-wave4.md)
 - [Wave 5 articulation implementation brief](docs/wave5-articulation-brief.md) & [Wave 5 report](docs/articulation-wave5.md)
+- [Recipes: authoring assets in JSON](docs/recipes.md)
 - [Roadmap](docs/roadmap.md)
 
 No license selected yet; repository owner to decide.

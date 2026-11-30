@@ -170,12 +170,12 @@ impl RigSpec {
 
         for s in world_sockets {
             s.validate()?;
-            if !valid_identifier(s.name) || !seen.insert(s.name.to_string()) {
+            if !valid_identifier(&s.name) || !seen.insert(s.name.to_string()) {
                 return Err(format!("invalid or duplicate socket name '{}'", s.name));
             }
             let &j_idx = prelim
                 .joint_index_by_name
-                .get(s.attachment)
+                .get(s.attachment.as_str())
                 .ok_or_else(|| {
                     format!(
                         "socket '{}' references unknown joint '{}'",
