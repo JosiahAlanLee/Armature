@@ -1,23 +1,27 @@
 # Armature
 
-Headless, CPU-first procedural asset compiler for articulated game assets. Initial development fixture: Null Run's Armored Djinn cuirass.
+Headless, CPU-first procedural asset compiler for articulated game assets. Built-in fixtures: Null Run's Armored Djinn `cuirass`, hollow `helmet` + gorget + shader proxy, and combined `helmet_cuirass` alignment assembly.
 
-## Workspace & Wave 2 CLI
+## Workspace & Wave 3 CLI
 
-Dependency-free Rust workspace (`edition = "2021"`, `rust-version = "1.75"`) providing static scene validation, sealed parametric shells, GLB 2.0 export, six-view orthographic CPU conditioning, and shared-camera geometry comparison. No runtime Python, Blender, network, or GPU required.
+Dependency-free Rust workspace (`edition = "2021"`, `rust-version = "1.75"`) providing reusable procedural geometry primitives (lofts, parallel-transport sweeps, variable-thickness shells, cutout recesses, socket sidecars), GLB 2.0 export, six-view orthographic CPU conditioning, and shared-camera LOD comparison. No runtime Python, Blender, network, or GPU required.
 
 ```sh
 cargo test --workspace --locked --offline
 cargo build --workspace --release --locked --offline
-cargo run -p armature-cli --release --offline -- validate cuirass
-cargo run -p armature-cli --release --offline -- build cuirass out/cuirass.glb
-cargo run -p armature-cli --release --offline -- build cuirass out/cuirass-master.glb --master
-cargo run -p armature-cli --release --offline -- condition cuirass out/game --size 1024
-cargo run -p armature-cli --release --offline -- condition cuirass out/master --size 1024 --master --camera-normals --material-masks
-cargo run -p armature-cli --release --offline -- compare cuirass out/compare --size 1024
+./target/release/armature validate cuirass --master
+./target/release/armature validate helmet --master
+./target/release/armature build helmet out/helmet.glb
+./target/release/armature build helmet out/helmet-master.glb --master
+./target/release/armature build helmet out/helmet-proxy.glb --proxies-only
+./target/release/armature sockets helmet out/helmet-sockets.json
+./target/release/armature condition helmet out/helmet-game --size 1024 --camera-normals --material-masks
+./target/release/armature condition helmet out/helmet-master --size 1024 --master --camera-normals --material-masks
+./target/release/armature condition helmet out/helmet-proxy --size 512 --include-shader-proxies
+./target/release/armature compare helmet out/helmet-compare --size 1024
 ```
 
-Fixtures are constructed procedurally in memory (arbitrary GLB import is not yet implemented). `--master` increases structural shell tessellation (`39,584` vs `8,152` triangles); ornamentation, UVs, vertex normals, skeletons, and animation clips remain scheduled for subsequent milestones. `condition` and `compare` render one view at a time within a configurable working-buffer budget (`128 MiB` default via `--max-memory-mib`). Use a new or empty output directory, or an existing Armature bundle with only files listed in its manifest.
+Fixtures are constructed procedurally in memory (arbitrary GLB import is not yet implemented; see `docs/geometry-wave3.md` for Wave 3 kernel architecture, tolerances, and `helmet` acceptance metrics). `--master` increases shell, sweep, and loft tessellation while preserving gross volume and material IDs; UVs, vertex normals, skeletons, and animation clips remain scheduled for subsequent milestones. `condition` and `compare` render one view at a time within a configurable working-buffer budget (`128 MiB` default via `--max-memory-mib`). Use a new or empty output directory, or an existing Armature bundle with only files listed in its manifest.
 
 - [Scene contract v0.1](docs/scene-contract.md)
 - [Original renderer handoff (R1)](docs/renderer-handoff.md)
