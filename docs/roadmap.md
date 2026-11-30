@@ -7,7 +7,7 @@
 
 ## Next
 - **Wave 3 — Modeling kernel:** [implementation assignment and acceptance criteria](wave3-geometry-brief.md). Lofting, sweeps, variable-thickness shells, true recessed panels, attachment metadata/proxy volumes, helmet and gorget fixture, regression evidence. Preserve cuirass baseline.
-- Wave 4 — Surface pipeline: explicit normals/UV schema, baking, diffusion projection, seam checks and material integration. External GLB import/geometry comparison to be scoped independently.
+- **Wave 4 — Surface pipeline:** [implementation assignment and acceptance criteria](wave4-surface-brief.md). Explicit normals/UV schema, baking, diffusion projection, seam checks and material integration. External GLB import/geometry comparison to be scoped independently.
 - Wave 5 — Articulation: named joint transforms, rigid and weighted skin, clips, clearance and collision checks.
 - Wave 6 — Usability and distribution: scripting, optional GUI, prebuilt offline binaries and broader portability.
 
