@@ -1,0 +1,531 @@
+{
+ "schema": "armature.recipe.v0.1",
+ "name": "lever_switch",
+ "summary": "Wall-mounted 1950s throw switch: painted back box, cheek plates, pivot pin, hinged lever with a rubber grip. Rigged: the lever throws about the pin. Wall plane x = 0, Z up, map units.",
+ "detail": {
+  "game": {
+   "ring": 12,
+   "corner": 3,
+   "grip": 12
+  },
+  "master": {
+   "ring": 32,
+   "corner": 8,
+   "grip": 32
+  }
+ },
+ "materials": [
+  {
+   "name": "switch_paint",
+   "base_color": [
+    0.17,
+    0.21,
+    0.18,
+    1.0
+   ],
+   "metallic": 0.2,
+   "roughness": 0.75
+  },
+  {
+   "name": "bright_steel",
+   "base_color": [
+    0.42,
+    0.42,
+    0.4,
+    1.0
+   ],
+   "metallic": 0.95,
+   "roughness": 0.35
+  },
+  {
+   "name": "grip_rubber",
+   "base_color": [
+    0.05,
+    0.045,
+    0.04,
+    1.0
+   ],
+   "metallic": 0.0,
+   "roughness": 0.9
+  }
+ ],
+ "parts": [
+  {
+   "name": "back_box",
+   "material": "switch_paint",
+   "shapes": [
+    {
+     "loft": {
+      "sections": [
+       {
+        "origin": [
+         0,
+         0,
+         0
+        ],
+        "normal": [
+         1,
+         0,
+         0
+        ],
+        "up": [
+         0,
+         0,
+         1
+        ],
+        "profile": {
+         "rounded_rect": [
+          6,
+          9,
+          1.0
+         ],
+         "corner_segments": "corner"
+        }
+       },
+       {
+        "origin": [
+         2.0,
+         0,
+         0
+        ],
+        "normal": [
+         1,
+         0,
+         0
+        ],
+        "up": [
+         0,
+         0,
+         1
+        ],
+        "profile": {
+         "rounded_rect": [
+          6,
+          9,
+          1.0
+         ],
+         "corner_segments": "corner"
+        }
+       },
+       {
+        "origin": [
+         2.4,
+         0,
+         0
+        ],
+        "normal": [
+         1,
+         0,
+         0
+        ],
+        "up": [
+         0,
+         0,
+         1
+        ],
+        "profile": {
+         "rounded_rect": [
+          5.5,
+          8.5,
+          0.8
+         ],
+         "corner_segments": "corner"
+        }
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "cheek_plates",
+   "material": "bright_steel",
+   "shapes": [
+    {
+     "loft": {
+      "sections": [
+       {
+        "origin": [
+         2.35,
+         0.65,
+         1.0
+        ],
+        "normal": [
+         1,
+         0,
+         0
+        ],
+        "up": [
+         0,
+         0,
+         1
+        ],
+        "profile": {
+         "beveled_rect": [
+          0.3,
+          1.6,
+          0.08
+         ]
+        }
+       },
+       {
+        "origin": [
+         3.9,
+         0.65,
+         1.0
+        ],
+        "normal": [
+         1,
+         0,
+         0
+        ],
+        "up": [
+         0,
+         0,
+         1
+        ],
+        "profile": {
+         "beveled_rect": [
+          0.3,
+          1.6,
+          0.08
+         ]
+        }
+       }
+      ]
+     },
+     "copies": {
+      "translate": [
+       [
+        0,
+        0,
+        0
+       ],
+       [
+        0,
+        -1.3,
+        0
+       ]
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "pivot_pin",
+   "material": "bright_steel",
+   "shapes": [
+    {
+     "lathe": {
+      "origin": [
+       3.1,
+       -1.0,
+       1.0
+      ],
+      "axis": [
+       0,
+       1,
+       0
+      ],
+      "up": [
+       0,
+       0,
+       1
+      ],
+      "stations": [
+       [
+        0,
+        0.32
+       ],
+       [
+        0.12,
+        0.38
+       ],
+       [
+        1.88,
+        0.38
+       ],
+       [
+        2.0,
+        0.32
+       ]
+      ],
+      "segments": "ring"
+     }
+    }
+   ]
+  },
+  {
+   "name": "lever_arm",
+   "material": "bright_steel",
+   "attachment": "lever",
+   "shapes": [
+    {
+     "sweep": {
+      "path": [
+       [
+        3.1,
+        0,
+        0.85
+       ],
+       [
+        3.1,
+        0,
+        3.0
+       ],
+       [
+        3.45,
+        0,
+        4.6
+       ],
+       [
+        3.45,
+        0,
+        5.6
+       ]
+      ],
+      "profile": {
+       "rounded_rect": [
+        0.4,
+        0.6,
+        0.12
+       ],
+       "corner_segments": "corner"
+      },
+      "up": [
+       1,
+       0,
+       0
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "lever_grip",
+   "material": "grip_rubber",
+   "attachment": "lever",
+   "shapes": [
+    {
+     "lathe": {
+      "origin": [
+       3.45,
+       0,
+       5.3
+      ],
+      "axis": [
+       0,
+       0,
+       1
+      ],
+      "up": [
+       1,
+       0,
+       0
+      ],
+      "stations": [
+       [
+        0,
+        0.45
+       ],
+       [
+        0.25,
+        0.58
+       ],
+       [
+        1.2,
+        0.62
+       ],
+       [
+        1.9,
+        0.55
+       ],
+       [
+        2.1,
+        0.35
+       ]
+      ],
+      "segments": "grip"
+     }
+    }
+   ]
+  }
+ ],
+ "sockets": [
+  {
+   "name": "wall_mount",
+   "attachment": "root",
+   "position": [
+    0,
+    0,
+    0
+   ],
+   "description": "Back of the box on the wall plane x = 0."
+  },
+  {
+   "name": "grip_end",
+   "attachment": "lever",
+   "position": [
+    3.45,
+    0,
+    7.4
+   ],
+   "description": "Top of the lever grip, for a hand or a pull-cord."
+  }
+ ],
+ "rig": {
+  "joints": [
+   {
+    "name": "root",
+    "pivot": [
+     0,
+     0,
+     0
+    ]
+   },
+   {
+    "name": "lever",
+    "parent": "root",
+    "pivot": [
+     3.1,
+     0,
+     1.0
+    ],
+    "limits_deg": {
+     "pitch": [
+      0,
+      150
+     ]
+    }
+   }
+  ],
+  "allowed_overlaps": [
+   [
+    "lever_arm",
+    "pivot_pin"
+   ],
+   [
+    "cheek_plates",
+    "pivot_pin"
+   ],
+   [
+    "back_box",
+    "cheek_plates"
+   ],
+   [
+    "lever_arm",
+    "lever_grip"
+   ]
+  ],
+  "clips": [
+   {
+    "name": "THROW_ON",
+    "fps": 24,
+    "frames": 24,
+    "tracks": [
+     {
+      "joint": "lever",
+      "axis": [
+       0,
+       1,
+       0
+      ],
+      "keys": [
+       [
+        0,
+        0
+       ],
+       [
+        14,
+        150
+       ],
+       [
+        18,
+        143
+       ],
+       [
+        23,
+        146
+       ]
+      ]
+     }
+    ],
+    "events": [
+     {
+      "frame": 14,
+      "name": "contact_made",
+      "note": "Lever reaches the ON stop."
+     }
+    ]
+   },
+   {
+    "name": "THROW_OFF",
+    "fps": 24,
+    "frames": 24,
+    "tracks": [
+     {
+      "joint": "lever",
+      "axis": [
+       0,
+       1,
+       0
+      ],
+      "keys": [
+       [
+        0,
+        146
+       ],
+       [
+        20,
+        0
+       ],
+       [
+        23,
+        0
+       ]
+      ]
+     }
+    ]
+   },
+   {
+    "name": "RATTLE",
+    "fps": 24,
+    "frames": 24,
+    "looping": true,
+    "tracks": [
+     {
+      "joint": "lever",
+      "axis": [
+       0,
+       1,
+       0
+      ],
+      "keys": [
+       [
+        0,
+        0
+       ],
+       [
+        6,
+        4
+       ],
+       [
+        12,
+        0
+       ],
+       [
+        18,
+        3
+       ],
+       [
+        24,
+        0
+       ]
+      ],
+      "ease": "linear"
+     }
+    ]
+   }
+  ]
+ }
+}

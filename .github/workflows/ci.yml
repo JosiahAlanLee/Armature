@@ -34,9 +34,9 @@ jobs:
           rustc -vV
           cargo -vV
 
-      - name: Check formatting on Wave 2-5 owned crates
+      - name: Check formatting on Wave 2-5 and recipe crates
         if: matrix.toolchain == 'stable'
-        run: cargo fmt -p armature-geometry -p armature-render -p armature-surface -p armature-rig -p armature-export -p armature-cli -- --check
+        run: cargo fmt -p armature-geometry -p armature-render -p armature-surface -p armature-rig -p armature-export -p armature-recipe -p armature-cli -- --check
 
       - name: Run workspace unit tests (offline + locked)
         run: cargo test --workspace --locked --offline
@@ -44,9 +44,9 @@ jobs:
       - name: Build release workspace binaries (offline + locked)
         run: cargo build --workspace --release --locked --offline
 
-      - name: Run strict Clippy on Wave 2-5 owned crates
+      - name: Run strict Clippy on Wave 2-5 and recipe crates
         if: matrix.toolchain == 'stable'
-        run: cargo clippy -p armature-geometry -p armature-render -p armature-surface -p armature-rig -p armature-export -p armature-cli --no-deps --all-targets --locked --offline -- -D warnings
+        run: cargo clippy -p armature-geometry -p armature-render -p armature-surface -p armature-rig -p armature-export -p armature-recipe -p armature-cli --no-deps --all-targets --locked --offline -- -D warnings
 
       - name: Smoke-test CLI build, conditioning, comparison, surface pipeline, and byte determinism
         shell: bash
@@ -81,3 +81,15 @@ jobs:
           ./target/release/armature animate deformable_limb out/limb_anim.glb
           ./target/release/armature pose helmet_cuirass out/djinn_pose --rig out/djinn_rig_a --clip LOOK_LEFT --frame 12 --size 256
           ./target/release/armature check-motion helmet_cuirass out/djinn_motion --rig out/djinn_rig_a --size 256
+          ./target/release/armature validate examples/recipes/cage_lamp.json --master
+          ./target/release/armature build examples/recipes/cage_lamp.json out/lamp_a.glb --metres
+          ./target/release/armature build examples/recipes/cage_lamp.json out/lamp_b.glb --metres
+          cmp out/lamp_a.glb out/lamp_b.glb
+          ./target/release/armature unwrap examples/recipes/cage_lamp.json out/lamp_uv --size 512
+          ./target/release/armature bake examples/recipes/cage_lamp.json out/lamp_bake --uv out/lamp_uv
+          ./target/release/armature reproject examples/recipes/cage_lamp.json out/lamp_surface --uv out/lamp_uv --bake out/lamp_bake --procedural
+          ./target/release/armature build examples/recipes/cage_lamp.json out/lamp_textured.glb --surface out/lamp_surface
+          ./target/release/armature rig examples/recipes/lever_switch.json out/switch_rig
+          ./target/release/armature validate-rig examples/recipes/lever_switch.json --rig out/switch_rig --master
+          ./target/release/armature check-motion examples/recipes/lever_switch.json out/switch_motion --rig out/switch_rig --size 256
+          ./target/release/armature animate examples/recipes/lever_switch.json out/switch_anim.glb --rig out/switch_rig --metres

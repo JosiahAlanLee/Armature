@@ -9,6 +9,7 @@
 
 ## Current / Next
 - **Wave 5 — Articulation:** [implementation brief](wave5-articulation-brief.md) and [implementation report](articulation-wave5.md). Versioned `armature.rig.v0.1` / `bindings.v0.1` / `animation.v0.1` / `pose.v0.1` / `motion.v0.1` contracts, rigid armor and `visor_void_proxy` attachments, weighted LBS skinning (`deformable_limb`), dual-BVH 3D triangle clearance audit (`410` poses, `0` unexpected intersections), animated GLB 2.0 export with independent pose reconstruction verification, and `uzdoom-nullrun` IQM v2 engine ingestion audit.
-- Wave 6 — Engine bridge, usability, and distribution: GLB 2.0 -> IQM v2 + `MODELDEF` converter for `uzdoom-nullrun`, live asymmetric normal-map lighting check, scripting, optional GUI, and prebuilt offline binaries.
+- **Authoring (2026-11-30 dogfood follow-up):** `armature.recipe.v0.1` JSON recipes accepted by every CLI command, recipe rigs (joints, hinge/offset clips) through `rig`/`animate`/`pose`/`check-motion`, public lathe and circle/ellipse helpers, owned socket strings, `--metres` GLB export, material-family procedural tiles ([guide](recipes.md)).
+- Wave 6 — Engine bridge, usability, and distribution: GLB 2.0 -> IQM v2 + `MODELDEF` converter for `uzdoom-nullrun`, live asymmetric normal-map lighting check, recipe extensions (more shape kinds, booleans, multi-axis tracks), optional GUI, and prebuilt offline binaries.
 
 Maintenance can proceed separately: external GLB import/comparison, cross-platform CI runner verification. No library adoption without a reproducible test, license review and memory/performance measurements. No Blender runtime dependency. Do not change Null Run or Leviathan from this repo.

@@ -1,0 +1,225 @@
+# Recipes (`armature.recipe.v0.1`)
+
+A recipe is a JSON file that describes an asset with the same kernel the built-in fixtures use, so
+you can model, texture, rig and export something new without writing Rust or rebuilding Armature.
+Every CLI command that takes `<fixture>` also takes a recipe path:
+
+```sh
+armature validate examples/recipes/cage_lamp.json
+armature build examples/recipes/cage_lamp.json out/lamp.glb --metres
+armature unwrap examples/recipes/cage_lamp.json out/lamp-uv --size 2048
+armature bake examples/recipes/cage_lamp.json out/lamp-bake --uv out/lamp-uv
+armature reproject examples/recipes/cage_lamp.json out/lamp-surface --uv out/lamp-uv --bake out/lamp-bake --procedural
+armature build examples/recipes/cage_lamp.json out/lamp-textured.glb --surface out/lamp-surface
+
+armature rig examples/recipes/lever_switch.json out/switch-rig
+armature check-motion examples/recipes/lever_switch.json out/switch-motion --rig out/switch-rig
+armature animate examples/recipes/lever_switch.json out/switch.glb --rig out/switch-rig --metres
+```
+
+The CLI loads the file once and then refers to the asset by the recipe's `name`, so manifests
+from one stage (`unwrap`, `bake`, `rig`, ...) match the next stage as long as you pass the same
+recipe. A recipe may not reuse a built-in fixture name.
+
+Two worked examples live in `examples/recipes/`:
+
+- `cage_lamp.json`: a caged bulkhead wall lamp (back box, turned fitter, hollow glass globe, swept
+  wire cage, bent conduit, screws, a glow `shader_proxy`). It reproduces the hand-written Rust
+  fixture from the 2026-11-30 dogfood exactly (same triangle counts at both detail levels).
+- `lever_switch.json`: a wall throw switch with a two-joint rig and three clips. Its first draft
+  failed `check-motion` (the lever tail passed 0.04 u from the box); moving the pivot out fixed it.
+
+## Conventions
+
+- Map units (Null Run: 32 u = 1 m), `+X` forward, `+Y` left, `+Z` up, right-handed.
+- Every shape must come out as a closed, positive-volume solid. Shapes in one part may overlap
+  (a rib buried in a boss is fine); parts may overlap too.
+- Names (recipe, materials, parts, sockets, joints) are 1-128 ASCII letters, digits, `_` or `-`.
+- Unknown keys are errors, and every error names the field (`parts[3].shapes[0].lathe.segments`).
+- Files are capped at 4 MiB.
+
+## Top level
+
+```json
+{
+  "schema": "armature.recipe.v0.1",
+  "name": "cage_lamp",
+  "summary": "optional text",
+  "detail": { "game": { "ring": 16 }, "master": { "ring": 48 } },
+  "materials": [ ... ],
+  "parts": [ ... ],
+  "sockets": [ ... ],
+  "rig": { ... }
+}
+```
+
+`detail` holds named counts for the two levels of detail. Anywhere a count is expected you can
+write a number (`"segments": 12`) or a detail key (`"segments": "ring"`); `game` and `master` must
+define the same keys. `build`/`validate` use `game` unless `--master` is given; `compare` and `bake`
+use both.
+
+### Materials
+
+```json
+{ "name": "cast_iron", "base_color": [0.09, 0.085, 0.08, 1.0], "metallic": 0.85, "roughness": 0.62 }
+```
+
+`base_color` is linear RGB or RGBA in `0..1`; `metallic` defaults to 0 and `roughness` to 0.8.
+
+The procedural texture fallback (`reproject --procedural`, and texels no candidate view covers)
+picks a pattern from words in the material name:
+
+| Words in the name | Pattern |
+|---|---|
+| `glass` | faint waviness with an embedded square wire mesh |
+| `paint`, `lacquer` | orange peel with chipped patches |
+| `iron`, `steel`, `metal`, `wire`, `rivet`, `zinc`, `chrome` | mottling with fine pitting |
+| `rubber`, `tar`, `bitumen`, `felt` | fine even grain |
+| `wood`, `timber`, `plank` | warped grain stripes |
+| `stone`, `brick`, `concrete`, `plaster`, `masonry` | speckle and mottling |
+| anything else | the original bronze brush pattern (`ceramic` and `cobalt` keep theirs) |
+
+### Parts
+
+```json
+{ "name": "fitter", "material": "cast_iron", "role": "surface", "attachment": "root",
+  "shapes": [ { "lathe": { ... } } ] }
+```
+
+`role` is `surface` (default) or `shader_proxy` (an invisible volume for an engine effect, like
+the lamp's glow). `attachment` defaults to `root`; when the recipe has a rig it must name a joint.
+A part's shapes (and their copies) are merged into one mesh.
+
+### Shapes
+
+Each shape has exactly one of the four kinds below, plus optional `copies`.
+
+**`lathe`**: a solid of revolution. `stations` are `[s, r]`: distance along `axis` from `origin`,
+and radius there; `s` must strictly increase and `r` must be positive.
+
+```json
+{ "lathe": { "origin": [1.75, 0, 0], "axis": [1, 0, 0], "up": [0, 0, 1],
+             "stations": [[0, 3.45], [0.45, 3.45], [0.75, 3.1]],
+             "segments": "ring", "subdivisions": 1 } }
+```
+
+`up` (optional) is any vector not parallel to the axis; it only fixes where the ring seam starts.
+
+**`lathe_shell`**: a hollow shell of revolution, open at both ends with sealed rims (globes,
+shades, sleeves). `wall` is the radial thickness and must be smaller than every radius; `steps` is
+rows per span between stations.
+
+```json
+{ "lathe_shell": { "origin": [0, 0, 0], "axis": [1, 0, 0], "wall": 0.18,
+                   "meridian": [ { "ellipse": { "centre": 5.69, "radii": [3.5, 3.6],
+                                                "from_deg": 52.3, "to_deg": 163.9, "steps": "globe_v" } } ],
+                   "segments": "globe_u", "steps": 1 } }
+```
+
+**`loft`**: a capped solid through planar sections (each `origin`, `normal`, optional `up`,
+`profile`). End profiles must be convex.
+
+```json
+{ "loft": { "sections": [
+    { "origin": [0, 0, 0], "normal": [1, 0, 0], "up": [0, 0, 1],
+      "profile": { "rounded_rect": [8, 10, 1.4], "corner_segments": "corner" } },
+    { "origin": [1.8, 0, 0], "normal": [1, 0, 0], "up": [0, 0, 1],
+      "profile": { "rounded_rect": [7.4, 9.4, 1.1], "corner_segments": "corner" } } ] } }
+```
+
+Section profiles are 2D in the section's frame: `u` is `up × normal`, `v` is `up`.
+
+**`sweep`**: a convex profile swept along a path with rotation-minimising frames. `up` must not be
+parallel to the path's start; `roll_deg` turns the profile; `closed: true` makes a ring (a full
+360° arc repeats its start point, which is dropped automatically).
+
+```json
+{ "sweep": { "path": [ [0.9, 0, 5.2], [0.9, 0, 12],
+                       { "arc": { "centre": [-0.7, 0, 12], "u": [1, 0, 0], "v": [0, 0, 1],
+                                  "radius": 1.6, "from_deg": 0, "to_deg": 90, "steps": "bend" } },
+                       [-1.7, 0, 13.6] ],
+             "profile": { "circle": 0.5, "segments": "pipe" }, "up": [0, 1, 0] } }
+```
+
+### Profiles
+
+| Profile | Fields |
+|---|---|
+| `{"circle": r, "segments": n}` | circle of radius `r` |
+| `{"ellipse": [rx, ry], "segments": n}` | ellipse |
+| `{"rect": [w, h]}` | rectangle |
+| `{"rounded_rect": [w, h, r], "corner_segments": n}` | rounded rectangle |
+| `{"beveled_rect": [w, h, c]}` | chamfered rectangle |
+| `{"points": [[u, v], ...]}` | any counter-clockwise ring (convex where the kind needs it) |
+
+### Station and path generators
+
+Station lists (`stations`, `meridian`) mix explicit `[s, r]` items with elliptical arcs:
+`{"ellipse": {"centre": c, "radii": [a, b], "from_deg": t0, "to_deg": t1, "steps": n}}` gives
+`s = c - a cos t`, `r = b sin t` (0° is the near pole, 90° the equator, 180° the far pole).
+
+Paths mix explicit `[x, y, z]` points with arcs:
+`{"arc": {"centre": c, "u": U, "v": V, "radius": r | "radii": [a, b], "from_deg": t0, "to_deg": t1, "steps": n}}`
+gives `c + a cos t U + b sin t V`. Repeated points where items meet are merged.
+
+### Copies
+
+```json
+"copies": { "rotate": { "axis": [1, 0, 0], "origin": [0, 0, 0], "count": 6, "start_deg": 30 } }
+"copies": { "translate": [[0, 0, 0], [0, -5.8, 0], [0, 0, -7.8]] }
+```
+
+`rotate` makes `count` copies (`step_deg` defaults to `360 / count`); `translate` makes one copy
+per offset. The original is not kept separately, so include `[0, 0, 0]` or start at 0° to keep it.
+
+### Sockets
+
+```json
+{ "name": "light_origin", "attachment": "root", "position": [5.69, 0, 0],
+  "forward": [1, 0, 0], "left": [0, 1, 0], "up": [0, 0, 1], "description": "..." }
+```
+
+Axes default to `+X`, `+Y`, `+Z` and must be a right-handed orthonormal basis.
+
+## Rig
+
+A rig makes the asset work with `rig`, `validate-rig`, `animate`, `pose` and `check-motion`. Parts
+are bound rigidly to the joint named by their `attachment`.
+
+```json
+"rig": {
+  "joints": [ { "name": "root", "pivot": [0, 0, 0] },
+              { "name": "lever", "parent": "root", "pivot": [3.1, 0, 1.0],
+                "limits_deg": { "pitch": [0, 150] } } ],
+  "allowed_overlaps": [ ["lever_arm", "pivot_pin"] ],
+  "clips": [
+    { "name": "THROW_ON", "fps": 24, "frames": 24,
+      "tracks": [ { "joint": "lever", "axis": [0, 1, 0],
+                    "keys": [[0, 0], [14, 150], [18, 143], [23, 146]], "ease": "smooth" } ],
+      "events": [ { "frame": 14, "name": "contact_made", "note": "Lever reaches the ON stop." } ] } ] }
+```
+
+- Joints are listed parents first; `pivot` is the rest position in world space. Rest rotations are
+  identity.
+- A track rotates its joint about `axis` (world and joint frames agree at rest) by the keyed angle
+  in degrees, and/or moves it by `offset_keys` (`[frame, [dx, dy, dz]]`). Keys are held flat
+  outside their range; `ease` is `smooth` (default) or `linear`.
+- `frames` is the sample count. A `looping` clip samples frames `0..frames-1` and may key frame
+  `frames` to close the loop.
+- `allowed_overlaps` lists part pairs that touch by design (a pin through a lever). Everything else
+  must keep the motion audit's clearance (0.15 u at rest, 0.25 u while moving).
+- `limits_deg` is recorded in the rig contract for engines and tools; clips are not clamped to it.
+
+## Units
+
+GLBs are written in map units by default, which glTF tools read as metres, so a 10 u lamp arrives
+10 m tall. `build` and `animate` take `--metres` (32 u per metre) or `--unit-scale <u_per_unit>`:
+the scene is placed under one `armature_units` node with that scale and `asset.extras.units` is
+updated. Vertex, skin, joint and animation data are untouched, so pose verification still runs on
+the map-unit data.
+
+## Kernel helpers used by recipes
+
+The same building blocks are public in `armature-geometry` for Rust users:
+`lathe_solid`, `lathe_shell`, `profile_circle`, `profile_ellipse` and `merge_meshes`, alongside the
+existing lofts, sweeps and shells.

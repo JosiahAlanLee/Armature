@@ -6,6 +6,7 @@ members = [
     "crates/armature-render",
     "crates/armature-surface",
     "crates/armature-rig",
+    "crates/armature-recipe",
     "crates/armature-cli",
 ]
 resolver = "2"
