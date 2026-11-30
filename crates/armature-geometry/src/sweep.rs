@@ -19,7 +19,7 @@ use crate::loft::{loft_solid, validate_strictly_convex_ccw_ring, Section3D};
 use crate::validate::{validate_closed_solid, MAX_PRIMITIVE_TRIANGLES, MAX_PRIMITIVE_VERTICES};
 use crate::vec::{add, finite3, normalize, rotate_around_axis, scale};
 use armature_core::{cross, dot, sub, Mesh, Vec3};
-use std::f32::consts::PI;
+use std::f32::consts::{PI, TAU};
 
 const MIN_SEG_LEN: f32 = 1e-4;
 const MIN_TURN_COS: f32 = -0.25;
@@ -306,6 +306,32 @@ pub fn sweep_closed_loop(
     };
     validate_closed_solid(&mesh, MAX_PRIMITIVE_VERTICES, MAX_PRIMITIVE_TRIANGLES)?;
     Ok(mesh)
+}
+
+/// Points of a regular `n`-gon ellipse ring, counter-clockwise from `+u` (no validation).
+pub(crate) fn ellipse_ring_points(rx: f32, ry: f32, n: usize) -> Vec<[f32; 2]> {
+    (0..n)
+        .map(|i| {
+            let a = TAU * (i as f32) / (n as f32);
+            [rx * a.cos(), ry * a.sin()]
+        })
+        .collect()
+}
+
+/// Counter-clockwise ellipse profile with `segments` points (`3..=512`), centred on the origin.
+pub fn profile_ellipse(rx: f32, ry: f32, segments: usize) -> Result<Vec<[f32; 2]>, String> {
+    if !rx.is_finite() || !ry.is_finite() || rx <= 1e-4 || ry <= 1e-4 {
+        return Err("profile_ellipse radii must be finite and positive".into());
+    }
+    if !(3..=512).contains(&segments) {
+        return Err("profile_ellipse segments must be in 3..=512".into());
+    }
+    Ok(ellipse_ring_points(rx, ry, segments))
+}
+
+/// Counter-clockwise circle profile with `segments` points (`3..=512`), centred on the origin.
+pub fn profile_circle(radius: f32, segments: usize) -> Result<Vec<[f32; 2]>, String> {
+    profile_ellipse(radius, radius, segments)
 }
 
 pub fn profile_rect(width: f32, height: f32) -> Result<Vec<[f32; 2]>, String> {

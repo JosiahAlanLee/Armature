@@ -255,31 +255,31 @@ pub fn cuirass_sockets() -> Vec<crate::socket::Socket> {
     use crate::socket::Socket;
     vec![
         Socket {
-            name: "spine_waist",
-            attachment: "spine",
+            name: "spine_waist".into(),
+            attachment: "spine".into(),
             position: [0.0, 0.0, 49.5],
             forward: [1.0, 0.0, 0.0],
             left: [0.0, 1.0, 0.0],
             up: [0.0, 0.0, 1.0],
-            description: "Lower cuirass waist ring reference socket.",
+            description: "Lower cuirass waist ring reference socket.".into(),
         },
         Socket {
-            name: "chest_core",
-            attachment: "chest",
+            name: "chest_core".into(),
+            attachment: "chest".into(),
             position: [0.0, 0.0, 63.0],
             forward: [1.0, 0.0, 0.0],
             left: [0.0, 1.0, 0.0],
             up: [0.0, 0.0, 1.0],
-            description: "Thoracic cuirass core reference socket.",
+            description: "Thoracic cuirass core reference socket.".into(),
         },
         Socket {
-            name: "neck_collar",
-            attachment: "chest",
+            name: "neck_collar".into(),
+            attachment: "chest".into(),
             position: [0.0, 0.0, 74.5],
             forward: [1.0, 0.0, 0.0],
             left: [0.0, 1.0, 0.0],
             up: [0.0, 0.0, 1.0],
-            description: "Upper cuirass collar interface below gorget.",
+            description: "Upper cuirass collar interface below gorget.".into(),
         },
     ]
 }

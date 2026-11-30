@@ -14,20 +14,23 @@ use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Socket {
-    pub name: &'static str,
-    pub attachment: &'static str,
+    pub name: String,
+    pub attachment: String,
     /// Rest-space world position (`+X` forward, `+Y` left, `+Z` up, map units).
     pub position: Vec3,
     pub forward: Vec3,
     pub left: Vec3,
     pub up: Vec3,
-    pub description: &'static str,
+    pub description: String,
 }
 
 impl Socket {
     pub fn validate(&self) -> Result<(), String> {
-        if self.name.is_empty() || self.attachment.is_empty() {
-            return Err("socket name and attachment must be non-empty".into());
+        if !is_identifier(&self.name) || !is_identifier(&self.attachment) {
+            return Err(format!(
+                "socket name '{}' and attachment '{}' must be 1-128 ASCII letters, digits, '_' or '-'",
+                self.name, self.attachment
+            ));
         }
         if !finite3(self.position)
             || !finite3(self.forward)
@@ -70,6 +73,30 @@ fn fmt_v3(v: Vec3) -> String {
 }
 
 /// Serialize a fixture's validated socket table as deterministic `armature.sockets.v0.1` JSON.
+fn is_identifier(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Escape text for the inside of a JSON string literal (quotes, backslashes, control characters).
+pub fn json_escape_inner(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 pub fn sockets_manifest_json(fixture: &str, sockets: &[Socket]) -> Result<String, String> {
     for s in sockets {
         s.validate()?;
@@ -94,7 +121,7 @@ pub fn sockets_manifest_json(fixture: &str, sockets: &[Socket]) -> Result<String
                 gfwd = fmt_v3(Socket::to_glb_vec(s.forward)),
                 gleft = fmt_v3(Socket::to_glb_vec(s.left)),
                 gup = fmt_v3(Socket::to_glb_vec(s.up)),
-                desc = s.description,
+                desc = json_escape_inner(&s.description),
             )
         })
         .collect();
@@ -113,7 +140,7 @@ pub fn sockets_manifest_json(fixture: &str, sockets: &[Socket]) -> Result<String
             r#"  "sockets": ["#,
             "\n{entries}\n  ]\n}}\n"
         ),
-        fixture = fixture,
+        fixture = json_escape_inner(fixture),
         entries = entries.join(",\n"),
     ))
 }

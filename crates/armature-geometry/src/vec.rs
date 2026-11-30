@@ -80,8 +80,8 @@ pub fn rotate_around_axis(v: Vec3, axis: Vec3, angle_rad: f32) -> Vec3 {
 pub fn frame_from_normal_and_up(normal: Vec3, up_hint: Vec3) -> Result<(Vec3, Vec3, Vec3), String> {
     let n = normalize(normal).ok_or("invalid or zero section normal")?;
     let hint = normalize(up_hint).ok_or("invalid or zero up_hint")?;
-    // Choose u = hint × n? Wait: if n = +Z and hint = +Y: u × v = n => if v = +Y, u = v × n = +Y × +Z = +X,
-    // check u × v = +X × +Y = +Z = n!
+    // v is the hint projected off the normal; u = v × n so that u × v = n (right-handed).
+    // Example: n = +Z, hint = +Y gives v = +Y and u = +X.
     let proj_v = sub(hint, scale(n, dot(hint, n)));
     let v = normalize(proj_v).ok_or("up_hint is collinear with section normal")?;
     let u = normalize(cross(v, n)).ok_or("failed to orthonormalize section u_axis")?;
