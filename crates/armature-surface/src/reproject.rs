@@ -420,8 +420,7 @@ pub fn load_candidates_manifest(
                 .ok_or("candidate view byte overflow")?;
             charge_working_bytes(&mut retained_bytes, view_bytes, limits)?;
             // The render pass is allocated after decoding. Its reservation can cover the input file.
-            let input_budget =
-                limits.max_working_bytes - (retained_bytes - pass_bytes);
+            let input_budget = limits.max_working_bytes - (retained_bytes - pass_bytes);
             let img = load_bounded_rgb_image(
                 &base_dir.join(img_rel),
                 fmt,

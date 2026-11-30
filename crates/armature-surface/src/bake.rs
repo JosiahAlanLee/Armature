@@ -1283,7 +1283,9 @@ mod tests {
         assert_eq!(wrong_bake.total_valid_hits, 0);
         assert!(wrong_bake.total_rejected_incompatible > 0);
         let mut reordered = low.clone();
-        reordered.materials.insert(0, wrong_material.materials[0].clone());
+        reordered
+            .materials
+            .insert(0, wrong_material.materials[0].clone());
         reordered.parts[0].material = 1;
         let reordered_bake = bake_master_to_game(
             &low,
