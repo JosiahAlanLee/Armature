@@ -70,3 +70,14 @@ jobs:
           ./target/release/armature build helmet out/helmet-textured-a.glb --surface out/h_surf
           ./target/release/armature build helmet out/helmet-textured-b.glb --surface out/h_surf
           cmp out/helmet-textured-a.glb out/helmet-textured-b.glb
+          ./target/release/armature rig helmet_cuirass out/djinn_rig_a
+          ./target/release/armature rig helmet_cuirass out/djinn_rig_b
+          diff -r out/djinn_rig_a out/djinn_rig_b
+          ./target/release/armature validate-rig helmet_cuirass --rig out/djinn_rig_a
+          ./target/release/armature validate-rig helmet_cuirass --rig out/djinn_rig_a --master
+          ./target/release/armature animate helmet_cuirass out/djinn_anim_a.glb --rig out/djinn_rig_a
+          ./target/release/armature animate helmet_cuirass out/djinn_anim_b.glb --rig out/djinn_rig_a
+          cmp out/djinn_anim_a.glb out/djinn_anim_b.glb
+          ./target/release/armature animate deformable_limb out/limb_anim.glb
+          ./target/release/armature pose helmet_cuirass out/djinn_pose --rig out/djinn_rig_a --clip LOOK_LEFT --frame 12 --size 256
+          ./target/release/armature check-motion helmet_cuirass out/djinn_motion --rig out/djinn_rig_a --size 256

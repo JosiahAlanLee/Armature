@@ -116,3 +116,17 @@ Still open in the harness, left for the implementer because they depend on choic
 4. **The rigid gate is tighter than the brief in one place and missing in another.** Edge drift is gated at 1e-5 u absolute (the brief: 1e-4 relative, 1e-4 u absolute for short edges). Component volume drift (brief: 1e-3 relative) appears nowhere in the report, the manifest or the harness.
 5. **No IQM path.** Section 4 says the engine has no GLB loader. Wave 5 as reported ends at a standards-compliant animated GLB, so an engine adapter (GLB to IQM, or a direct IQM writer) is still unowned.
 6. **Reference file layout.** The surviving file mixes what the report assigns to `math.rs`, `skin.rs` and `pose.rs`. It is committed whole as `lib.rs`; the implementer should split it.
+
+## 6. Implementation delivered (2026-11-30)
+
+The implementation that sections 5.2 and 5.3 describe as lost has since been delivered as `armature-wave5-articulation.patch` (sha256 `b1a065e523052efb191319fa126c0e548c30bb5771c5221c8aa933c535a4997c`, 23 files). It is applied unmodified on `0641f1d` and merged into this branch. Where the two overlapped (`crates/armature-rig/Cargo.toml`, `crates/armature-rig/src/lib.rs`, `Cargo.lock`, `docs/roadmap.md`) the delivered files replace the reference seed; the seed remains in this branch's history (`8badc6d`).
+
+Measured on the merged tree, Linux x86_64, stable toolchain:
+
+- No change under the frozen paths (`armature-core`, `armature-geometry`, scene contract, wave 3-5 briefs).
+- `cargo test --workspace --locked --offline`: 51 passed, 0 failed (8 in `armature-rig`).
+- `cargo build --workspace --release --locked --offline`: clean.
+- The bundle's own verifier against the release binary: static GLB digests match 4/4 baseline; 410 poses, 0 intersections, moving minimum 0.4372 u, static minimum 0.1709 u.
+- `tools/wave5/verify_wave5_suite.py` (the hardened harness of 5.3) on the delivered compiled outputs: all gates pass, three GLBs audited (2 joints / 2 clips, 6 joints / 6 clips twice).
+
+Not measured locally: `cargo fmt --check` and strict Clippy (neither component is installed here); CI runs both on all six legs. The points for the architect in 5.4 are unchanged by this delivery and still open.

@@ -993,6 +993,71 @@ pub fn validate_rgb8_atlas_png(
     Ok(())
 }
 
+/// Decode a validated square RGB8 atlas PNG (`color_type = 2, bit_depth = 8`) within `max_working_bytes`.
+pub fn decode_rgb8_atlas_png(
+    png_bytes: &[u8],
+    atlas_size: u32,
+    max_working_bytes: usize,
+) -> Result<Vec<[u8; 3]>, String> {
+    let size = atlas_size as usize;
+    let pixels = size
+        .checked_mul(size)
+        .ok_or("PNG atlas pixel count overflow")?;
+    let scanline_bytes = pixels
+        .checked_mul(3)
+        .and_then(|n| n.checked_add(size))
+        .ok_or("PNG atlas byte count overflow")?;
+    let raw_bytes = pixels.checked_mul(3).ok_or("PNG raw byte overflow")?;
+    let compressed_budget = max_working_bytes
+        .checked_sub(scanline_bytes.saturating_add(raw_bytes))
+        .ok_or("PNG atlas decode exceeds working memory budget")?;
+    let (width, height, stride, decompressed) = read_png_scanlines(
+        png_bytes,
+        2,
+        DecodeLimits {
+            max_width: atlas_size,
+            max_height: atlas_size,
+            max_pixels: pixels,
+            max_compressed_bytes: compressed_budget,
+            max_decompressed_bytes: scanline_bytes,
+        },
+    )?;
+    if (width, height) != (atlas_size, atlas_size) {
+        return Err(format!(
+            "PNG dimensions {width}x{height} do not match atlas {atlas_size}x{atlas_size}"
+        ));
+    }
+    let bpp = 3usize;
+    let hu = height as usize;
+    let mut raw = vec![0u8; raw_bytes];
+    for y in 0..hu {
+        let ftype = decompressed[y * (stride + 1)];
+        let src = &decompressed[y * (stride + 1) + 1..(y + 1) * (stride + 1)];
+        for x in 0..stride {
+            let left = if x >= bpp {
+                raw[y * stride + x - bpp]
+            } else {
+                0
+            };
+            let above = if y > 0 { raw[(y - 1) * stride + x] } else { 0 };
+            let upper_left = if y > 0 && x >= bpp {
+                raw[(y - 1) * stride + x - bpp]
+            } else {
+                0
+            };
+            raw[y * stride + x] = match ftype {
+                0 => src[x],
+                1 => src[x].wrapping_add(left),
+                2 => src[x].wrapping_add(above),
+                3 => src[x].wrapping_add(((u16::from(left) + u16::from(above)) / 2) as u8),
+                4 => src[x].wrapping_add(paeth_predictor(left, above, upper_left)),
+                _ => return Err("invalid PNG scanline filter byte".into()),
+            };
+        }
+    }
+    Ok(raw.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect())
+}
+
 /// Return scanlines including their filter byte. Validation does not need to expand filtered pixels.
 fn read_png_scanlines(
     png_bytes: &[u8],
@@ -1555,12 +1620,20 @@ fn ensure_replaceable_bundle(dir: &Path, oracle: bool) -> Result<(), String> {
         return Ok(());
     }
 
-    if oracle || names.iter().any(|n| n == "surface_manifest.json") {
-        let (manifest, expected_schema) = if oracle {
-            ("oracle_manifest.json", "armature.oracle.v0.1")
-        } else {
-            ("surface_manifest.json", "armature.surface.v0.1")
-        };
+    let structural_manifest = if oracle {
+        Some(("oracle_manifest.json", "armature.oracle.v0.1"))
+    } else if names.iter().any(|n| n == "surface_manifest.json") {
+        Some(("surface_manifest.json", "armature.surface.v0.1"))
+    } else if names.iter().any(|n| n == "rig_manifest.json") {
+        Some(("rig_manifest.json", "armature.rig.v0.1"))
+    } else if names.iter().any(|n| n == "pose_manifest.json") {
+        Some(("pose_manifest.json", "armature.pose.v0.1"))
+    } else if names.iter().any(|n| n == "motion_manifest.json") {
+        Some(("motion_manifest.json", "armature.motion.v0.1"))
+    } else {
+        None
+    };
+    if let Some((manifest, expected_schema)) = structural_manifest {
         if !names.iter().any(|n| n == manifest) {
             return Err(refuse());
         }

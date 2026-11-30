@@ -585,6 +585,12 @@ pub struct FlattenedGlbPart {
     pub indices: Vec<u32>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct FlattenedGlbPartWithOrig {
+    pub flat: FlattenedGlbPart,
+    pub orig_vertex_indices: Vec<u32>,
+}
+
 #[inline]
 fn quant_bits(v: f32) -> u32 {
     let clean = if v.abs() < 1e-7 { 0.0 } else { v };
@@ -816,6 +822,86 @@ impl SurfaceMeshSet {
             tangents_glb,
             uvs,
             indices,
+        })
+    }
+
+    /// Flatten per-corner attributes into a seam-split indexed GLB stream while recording
+    /// each expanded vertex's `orig_vertex_index` for Wave 5 weighted skinning (`W5-A2`).
+    pub fn flatten_part_for_glb_with_orig_indices(
+        &self,
+        part_idx: usize,
+        mesh: &Mesh,
+        max_vertices_remaining: usize,
+    ) -> Result<FlattenedGlbPartWithOrig, String> {
+        let ps = self
+            .parts
+            .get(part_idx)
+            .ok_or("part_idx out of bounds in SurfaceMeshSet")?;
+        if ps.corners.len() != mesh.triangles.len() {
+            return Err("triangle count mismatch during GLB flattening".into());
+        }
+
+        type Key = (u32, [u32; 2], [u32; 3], [u32; 4]);
+        let mut map: std::collections::BTreeMap<Key, u32> = std::collections::BTreeMap::new();
+        let mut positions_glb = Vec::new();
+        let mut normals_glb = Vec::new();
+        let mut tangents_glb = Vec::new();
+        let mut uvs = Vec::new();
+        let mut orig_vertex_indices = Vec::new();
+        let mut indices = Vec::with_capacity(mesh.triangles.len() * 3);
+
+        for (ti, &tri) in mesh.triangles.iter().enumerate() {
+            for ci in 0..3 {
+                let orig_vi = tri[ci];
+                let ca = ps.corners[ti][ci];
+                let key: Key = (
+                    orig_vi,
+                    [quant_bits(ca.uv[0]), quant_bits(ca.uv[1])],
+                    [
+                        quant_bits(ca.normal[0]),
+                        quant_bits(ca.normal[1]),
+                        quant_bits(ca.normal[2]),
+                    ],
+                    [
+                        quant_bits(ca.tangent[0]),
+                        quant_bits(ca.tangent[1]),
+                        quant_bits(ca.tangent[2]),
+                        quant_bits(ca.tangent[3]),
+                    ],
+                );
+                let out_vi = if let Some(&existing) = map.get(&key) {
+                    existing
+                } else {
+                    if positions_glb.len() >= max_vertices_remaining {
+                        return Err("seam-expanded GLB vertex count exceeds SurfaceLimits".into());
+                    }
+                    let next = u32::try_from(positions_glb.len()).map_err(|_| "u32 overflow")?;
+                    let p_glb = to_glb_vec3(mesh.positions[orig_vi as usize]);
+                    let n_glb = normalize3(to_glb_vec3(ca.normal)).unwrap_or([0.0, 1.0, 0.0]);
+                    let t_glb =
+                        normalize3(to_glb_vec3([ca.tangent[0], ca.tangent[1], ca.tangent[2]]))
+                            .unwrap_or([1.0, 0.0, 0.0]);
+                    positions_glb.push(p_glb);
+                    normals_glb.push(n_glb);
+                    tangents_glb.push([t_glb[0], t_glb[1], t_glb[2], ca.tangent[3]]);
+                    uvs.push(ca.uv);
+                    orig_vertex_indices.push(orig_vi);
+                    map.insert(key, next);
+                    next
+                };
+                indices.push(out_vi);
+            }
+        }
+
+        Ok(FlattenedGlbPartWithOrig {
+            flat: FlattenedGlbPart {
+                positions_glb,
+                normals_glb,
+                tangents_glb,
+                uvs,
+                indices,
+            },
+            orig_vertex_indices,
         })
     }
 
