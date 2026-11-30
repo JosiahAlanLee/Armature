@@ -3,12 +3,12 @@ use armature_export::{
     glb_with_unit_scale, verify_animated_glb_pose_reconstruction, AnimatedGlbInput,
     TexturedGlbInput, MAP_UNITS_PER_METRE,
 };
-use armature_recipe::Recipe;
 use armature_geometry::{
     fixture_names_csv, lookup_fixture,
     socket::{filter_scene_by_role, sockets_manifest_json},
     validate::validate_closed_solid,
 };
+use armature_recipe::Recipe;
 use armature_render::{
     compare::{compare_and_write_six_views, ComparisonConfig, FramingPolicy},
     encode::{decode_rgb8_atlas_png, render_and_write_conditioning_with_fingerprint},
@@ -29,9 +29,9 @@ use armature_surface::{
 use std::{
     collections::BTreeMap,
     env, fs,
-    sync::{Mutex, OnceLock},
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::{Mutex, OnceLock},
 };
 
 const HELP_TEXT: &str = "\
@@ -1628,7 +1628,10 @@ mod tests {
         run_args(&svec(&["validate", &lamp, "--master"])).unwrap();
         run_args(&svec(&["build", &lamp, &p("lamp.glb")])).unwrap();
         run_args(&svec(&["build", &lamp, &p("lamp-m.glb"), "--metres"])).unwrap();
-        let (a, b) = (fs::read(p("lamp.glb")).unwrap(), fs::read(p("lamp-m.glb")).unwrap());
+        let (a, b) = (
+            fs::read(p("lamp.glb")).unwrap(),
+            fs::read(p("lamp-m.glb")).unwrap(),
+        );
         assert_ne!(a, b);
         assert!(String::from_utf8_lossy(&b).contains(r#""units":"metres""#));
         run_args(&svec(&["sockets", &lamp, &p("lamp-sockets.json")])).unwrap();
@@ -1638,17 +1641,42 @@ mod tests {
         assert!(e.contains("no 'rig' section"), "{e}");
 
         run_args(&svec(&["rig", &switch, &p("sw-rig")])).unwrap();
-        run_args(&svec(&["validate-rig", &switch, "--rig", &p("sw-rig"), "--master"])).unwrap();
-        run_args(&svec(&["check-motion", &switch, &p("sw-motion"), "--rig", &p("sw-rig"), "--size", "128"]))
-            .unwrap();
-        run_args(&svec(&["animate", &switch, &p("sw.glb"), "--rig", &p("sw-rig"), "--metres"])).unwrap();
+        run_args(&svec(&[
+            "validate-rig",
+            &switch,
+            "--rig",
+            &p("sw-rig"),
+            "--master",
+        ]))
+        .unwrap();
+        run_args(&svec(&[
+            "check-motion",
+            &switch,
+            &p("sw-motion"),
+            "--rig",
+            &p("sw-rig"),
+            "--size",
+            "128",
+        ]))
+        .unwrap();
+        run_args(&svec(&[
+            "animate",
+            &switch,
+            &p("sw.glb"),
+            "--rig",
+            &p("sw-rig"),
+            "--metres",
+        ]))
+        .unwrap();
         // A recipe may not shadow a built-in fixture.
         let shadow = root.join("shadow.json");
         fs::write(
             &shadow,
-            fs::read_to_string(&lamp)
-                .unwrap()
-                .replacen(r#""name": "cage_lamp""#, r#""name": "helmet""#, 1),
+            fs::read_to_string(&lamp).unwrap().replacen(
+                r#""name": "cage_lamp""#,
+                r#""name": "helmet""#,
+                1,
+            ),
         )
         .unwrap();
         let e = run_args(&svec(&["validate", &shadow.to_string_lossy()])).unwrap_err();

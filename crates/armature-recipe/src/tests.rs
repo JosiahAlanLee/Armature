@@ -32,7 +32,11 @@ fn example_recipes_build_closed_deterministic_scenes() {
                 validate_closed_solid(&p.mesh, 250_000, 400_000)
                     .unwrap_or_else(|e| panic!("{name} part {} failed: {e}", p.name));
             }
-            assert_eq!(s, r.build_scene(master).unwrap(), "{name} not deterministic");
+            assert_eq!(
+                s,
+                r.build_scene(master).unwrap(),
+                "{name} not deterministic"
+            );
         }
         for sk in r.sockets() {
             sk.validate().unwrap();
@@ -61,7 +65,10 @@ fn lever_switch_rig_samples_the_hinge() {
     assert_eq!(throw.sample_count, 24);
     let q = throw.channels[0].rotations.as_ref().unwrap()[14];
     // 150 degrees about +Y: q = (0, sin 75, 0, cos 75) up to sign.
-    assert!((q[1].abs() - 75f32.to_radians().sin()).abs() < 1e-4, "{q:?}");
+    assert!(
+        (q[1].abs() - 75f32.to_radians().sin()).abs() < 1e-4,
+        "{q:?}"
+    );
     let rattle = anims.clips.iter().find(|c| c.name == "RATTLE").unwrap();
     assert!(rattle.looping);
     assert_eq!(vrig.spec.fixture_name, "lever_switch");
@@ -79,11 +86,23 @@ fn errors_name_the_offending_field() {
     assert!(e.contains("no 'rig' section"), "{e}");
 
     let cases = [
-        (base.replace("\"segments\":8", "\"segmnets\":8"), "unknown key 'segmnets'"),
-        (base.replace("\"material\":\"iron\"", "\"material\":\"tin\""), "no material named 'tin'"),
-        (base.replace("\"segments\":8", "\"segments\":\"ring\""), "detail key 'ring'"),
+        (
+            base.replace("\"segments\":8", "\"segmnets\":8"),
+            "unknown key 'segmnets'",
+        ),
+        (
+            base.replace("\"material\":\"iron\"", "\"material\":\"tin\""),
+            "no material named 'tin'",
+        ),
+        (
+            base.replace("\"segments\":8", "\"segments\":\"ring\""),
+            "detail key 'ring'",
+        ),
         (base.replace("v0.1", "v9"), "recipe.schema"),
-        (base.replace("[[0,1],[1,1]]", "[[1,1],[0,1]]"), "s strictly increasing"),
+        (
+            base.replace("[[0,1],[1,1]]", "[[1,1],[0,1]]"),
+            "s strictly increasing",
+        ),
     ];
     for (src, want) in cases {
         let err = Recipe::from_json_str(&src)

@@ -401,7 +401,10 @@ fn hash3(x: u32, y: u32, seed: u32) -> f32 {
 
 /// Value noise on a `cells × cells` lattice that wraps at the tile edge (seamless), in `[0, 1)`.
 fn periodic_value_noise(u: f32, v: f32, cells: u32, seed: u32) -> f32 {
-    let (x, y) = (u.rem_euclid(1.0) * cells as f32, v.rem_euclid(1.0) * cells as f32);
+    let (x, y) = (
+        u.rem_euclid(1.0) * cells as f32,
+        v.rem_euclid(1.0) * cells as f32,
+    );
     let (x0, y0) = (x.floor(), y.floor());
     let (fx, fy) = (x - x0, y - y0);
     let (sx, sy) = (fx * fx * (3.0 - 2.0 * fx), fy * fy * (3.0 - 2.0 * fy));
@@ -433,7 +436,11 @@ fn family_grain(family: MaterialFamily, u: f32, v: f32, seed: u32) -> f32 {
         MaterialFamily::Metal => {
             let mottle = periodic_fbm(u, v, 4, 3, seed);
             let pit = periodic_value_noise(u, v, 48, seed ^ 0x5bd1);
-            let pits = if pit > 0.86 { -0.22 * (pit - 0.86) / 0.14 } else { 0.0 };
+            let pits = if pit > 0.86 {
+                -0.22 * (pit - 0.86) / 0.14
+            } else {
+                0.0
+            };
             1.0 + 0.24 * mottle + pits + 0.02
         }
         MaterialFamily::WiredGlass => {
@@ -529,9 +536,18 @@ mod family_tile_tests {
 
     #[test]
     fn families_are_recognised_and_old_names_keep_their_patterns() {
-        assert_eq!(MaterialFamily::from_name("cast_iron"), Some(MaterialFamily::Metal));
-        assert_eq!(MaterialFamily::from_name("wired_glass"), Some(MaterialFamily::WiredGlass));
-        assert_eq!(MaterialFamily::from_name("conduit_paint"), Some(MaterialFamily::Paint));
+        assert_eq!(
+            MaterialFamily::from_name("cast_iron"),
+            Some(MaterialFamily::Metal)
+        );
+        assert_eq!(
+            MaterialFamily::from_name("wired_glass"),
+            Some(MaterialFamily::WiredGlass)
+        );
+        assert_eq!(
+            MaterialFamily::from_name("conduit_paint"),
+            Some(MaterialFamily::Paint)
+        );
         for old in ["bronze", "ceramic", "cobalt", "sleeve_alloy", "void_proxy"] {
             assert_eq!(MaterialFamily::from_name(old), None, "{old}");
         }
@@ -539,13 +555,21 @@ mod family_tile_tests {
 
     #[test]
     fn family_tiles_vary_stay_seamless_and_are_deterministic() {
-        for name in ["cast_iron", "wired_glass", "conduit_paint", "rubber_gasket", "oak_plank", "brick"] {
+        for name in [
+            "cast_iron",
+            "wired_glass",
+            "conduit_paint",
+            "rubber_gasket",
+            "oak_plank",
+            "brick",
+        ] {
             let a = synthesize_seamless_material_tile(name, [0.3, 0.3, 0.3, 1.0], 128);
             let b = synthesize_seamless_material_tile(name, [0.3, 0.3, 0.3, 1.0], 128);
             assert_eq!(a.pixels, b.pixels, "{name} not deterministic");
             let lum: Vec<f32> = a.pixels.iter().map(|p| f32::from(p[1])).collect();
             let mean = lum.iter().sum::<f32>() / lum.len() as f32;
-            let sd = (lum.iter().map(|l| (l - mean) * (l - mean)).sum::<f32>() / lum.len() as f32).sqrt();
+            let sd = (lum.iter().map(|l| (l - mean) * (l - mean)).sum::<f32>() / lum.len() as f32)
+                .sqrt();
             assert!(sd > 2.0, "{name} tile is nearly flat (sd {sd})");
             // Seamless: the pattern at u = 1 (v = 1) equals the pattern at u = 0 (v = 0).
             let fam = MaterialFamily::from_name(name).unwrap();
@@ -555,7 +579,10 @@ mod family_tile_tests {
                 for (a0, a1) in [((0.0, t), (1.0, t)), ((t, 0.0), (t, 1.0))] {
                     let g0 = family_grain(fam, a0.0, a0.1, seed);
                     let g1 = family_grain(fam, a1.0, a1.1, seed);
-                    assert!((g0 - g1).abs() < 1e-4, "{name} not periodic at {a0:?}: {g0} vs {g1}");
+                    assert!(
+                        (g0 - g1).abs() < 1e-4,
+                        "{name} not periodic at {a0:?}: {g0} vs {g1}"
+                    );
                 }
             }
         }

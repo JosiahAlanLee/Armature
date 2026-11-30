@@ -20,7 +20,9 @@ fn check_meridian(what: &str, stations: &[[f32; 2]]) -> Result<(), String> {
     }
     for (i, st) in stations.iter().enumerate() {
         if !finite2(*st) || st[1] < MIN_RADIUS {
-            return Err(format!("{what}: station {i} must be finite with radius >= {MIN_RADIUS}"));
+            return Err(format!(
+                "{what}: station {i} must be finite with radius >= {MIN_RADIUS}"
+            ));
         }
         if i > 0 && st[0] - stations[i - 1][0] < MIN_STATION_ADVANCE {
             return Err(format!(
@@ -143,26 +145,52 @@ mod tests {
         .unwrap();
         let rep = validate_closed_solid(&m, 10_000, 10_000).unwrap();
         let want = std::f64::consts::PI * 4.0 * 3.0;
-        assert!((rep.total_volume - want).abs() / want < 0.01, "{}", rep.total_volume);
+        assert!(
+            (rep.total_volume - want).abs() / want < 0.01,
+            "{}",
+            rep.total_volume
+        );
         assert!((rep.bounds_min[1] - 2.0).abs() < 1e-4 && (rep.bounds_max[1] - 5.0).abs() < 1e-4);
     }
 
     #[test]
     fn lathe_shell_is_closed_hollow_and_rejects_walls_thicker_than_the_radius() {
         let meridian = [[0.0, 2.0], [1.0, 3.0], [2.0, 3.0], [3.0, 1.5]];
-        let m = lathe_shell([0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], &meridian, 0.2, 32, 3)
-            .unwrap();
+        let m = lathe_shell(
+            [0.0; 3],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            &meridian,
+            0.2,
+            32,
+            3,
+        )
+        .unwrap();
         let rep = validate_closed_solid(&m, 10_000, 10_000).unwrap();
         // Hollow: far less volume than the matching solid.
-        let solid = lathe_solid([0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], &meridian, 32, 3)
-            .unwrap();
+        let solid =
+            lathe_solid([0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], &meridian, 32, 3).unwrap();
         let solid_rep = validate_closed_solid(&solid, 10_000, 10_000).unwrap();
         assert!(rep.total_volume < 0.4 * solid_rep.total_volume);
-        assert!(lathe_shell([0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], &meridian, 1.6, 32, 1)
-            .is_err());
-        assert!(lathe_solid([0.0; 3], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0], &meridian, 32, 1)
-            .is_err());
-        assert!(lathe_solid([0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], &[[1.0, 1.0], [1.0, 2.0]], 8, 1)
-            .is_err());
+        assert!(lathe_shell(
+            [0.0; 3],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            &meridian,
+            1.6,
+            32,
+            1
+        )
+        .is_err());
+        assert!(lathe_solid([0.0; 3], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0], &meridian, 32, 1).is_err());
+        assert!(lathe_solid(
+            [0.0; 3],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            &[[1.0, 1.0], [1.0, 2.0]],
+            8,
+            1
+        )
+        .is_err());
     }
 }

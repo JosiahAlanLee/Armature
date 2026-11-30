@@ -674,7 +674,8 @@ pub fn helmet_sockets() -> Vec<Socket> {
             left: [0.0, 1.0, 0.0],
             up: [0.0, 0.0, 1.0],
             description:
-                "Cervical yaw/pitch clearance pivot between gorget throat collar and helmet base.".into(),
+                "Cervical yaw/pitch clearance pivot between gorget throat collar and helmet base."
+                    .into(),
         },
         Socket {
             name: "visor_cavity".into(),
@@ -683,7 +684,8 @@ pub fn helmet_sockets() -> Vec<Socket> {
             forward: [1.0, 0.0, 0.0],
             left: [0.0, 1.0, 0.0],
             up: [0.0, 0.0, 1.0],
-            description: "Interior cranial void anchor for external shader proxy experiments.".into(),
+            description: "Interior cranial void anchor for external shader proxy experiments."
+                .into(),
         },
         Socket {
             name: "crown_apex".into(),
@@ -692,7 +694,8 @@ pub fn helmet_sockets() -> Vec<Socket> {
             forward: [1.0, 0.0, 0.0],
             left: [0.0, 1.0, 0.0],
             up: [0.0, 0.0, 1.0],
-            description: "Top cupola finial reference socket within the 96-unit design envelope.".into(),
+            description: "Top cupola finial reference socket within the 96-unit design envelope."
+                .into(),
         },
     ]
 }

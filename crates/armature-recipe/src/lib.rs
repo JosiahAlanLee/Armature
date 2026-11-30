@@ -49,18 +49,16 @@ fn num(v: &JsonValue, at: &str) -> Result<f32, String> {
     Ok(x as f32)
 }
 fn string(v: &JsonValue, at: &str) -> Result<String, String> {
-    Ok(v.as_str().map_err(|_| format!("{at}: expected a string"))?.to_string())
+    Ok(v.as_str()
+        .map_err(|_| format!("{at}: expected a string"))?
+        .to_string())
 }
 fn vec3(v: &JsonValue, at: &str) -> Result<Vec3, String> {
     let a = arr(v, at)?;
     if a.len() != 3 {
         return Err(format!("{at}: expected [x, y, z]"));
     }
-    Ok([
-        num(&a[0], at)?,
-        num(&a[1], at)?,
-        num(&a[2], at)?,
-    ])
+    Ok([num(&a[0], at)?, num(&a[1], at)?, num(&a[2], at)?])
 }
 fn pair(v: &JsonValue, at: &str) -> Result<[f32; 2], String> {
     let a = arr(v, at)?;
@@ -290,11 +288,17 @@ fn parse_profile(v: &JsonValue, at: &str) -> Result<Profile, String> {
     };
     if let Some(r) = o.get("circle") {
         check_keys(o, &["circle", "segments"], at)?;
-        return Ok(Profile::Circle(num(r, &format!("{at}.circle"))?, seg(o, "segments")?));
+        return Ok(Profile::Circle(
+            num(r, &format!("{at}.circle"))?,
+            seg(o, "segments")?,
+        ));
     }
     if let Some(r) = o.get("ellipse") {
         check_keys(o, &["ellipse", "segments"], at)?;
-        return Ok(Profile::Ellipse(pair(r, &format!("{at}.ellipse"))?, seg(o, "segments")?));
+        return Ok(Profile::Ellipse(
+            pair(r, &format!("{at}.ellipse"))?,
+            seg(o, "segments")?,
+        ));
     }
     if let Some(r) = o.get("rect") {
         check_keys(o, &["rect"], at)?;
@@ -373,7 +377,9 @@ fn parse_path(v: &JsonValue, at: &str) -> Result<Vec<PathItem>, String> {
             let at = format!("{at}.arc");
             check_keys(
                 a,
-                &["centre", "u", "v", "radius", "radii", "from_deg", "to_deg", "steps"],
+                &[
+                    "centre", "u", "v", "radius", "radii", "from_deg", "to_deg", "steps",
+                ],
                 &at,
             )?;
             let radii = match (a.get("radius"), a.get("radii")) {
@@ -410,7 +416,11 @@ fn default_up(axis: Vec3) -> Vec3 {
 fn parse_shape(v: &JsonValue, at: &str) -> Result<Shape, String> {
     let o = obj(v, at)?;
     let kinds = ["lathe", "lathe_shell", "loft", "sweep"];
-    let present: Vec<&str> = kinds.iter().copied().filter(|k| o.contains_key(*k)).collect();
+    let present: Vec<&str> = kinds
+        .iter()
+        .copied()
+        .filter(|k| o.contains_key(*k))
+        .collect();
     if present.len() != 1 {
         return Err(format!(
             "{at}: a shape needs exactly one of lathe, lathe_shell, loft, sweep"
@@ -429,13 +439,23 @@ fn parse_shape(v: &JsonValue, at: &str) -> Result<Shape, String> {
         "lathe" => {
             check_keys(
                 b,
-                &["origin", "axis", "up", "stations", "segments", "subdivisions"],
+                &[
+                    "origin",
+                    "axis",
+                    "up",
+                    "stations",
+                    "segments",
+                    "subdivisions",
+                ],
                 at,
             )?;
             let axis = vec3(req(b, "axis", at)?, at)?;
             ShapeKind::Lathe {
                 origin: vec3(req(b, "origin", at)?, at)?,
-                up: b.get("up").map(|u| vec3(u, at)).unwrap_or(Ok(default_up(axis)))?,
+                up: b
+                    .get("up")
+                    .map(|u| vec3(u, at))
+                    .unwrap_or(Ok(default_up(axis)))?,
                 axis,
                 stations: parse_stations(req(b, "stations", at)?, &format!("{at}.stations"))?,
                 segments: Count::parse(req(b, "segments", at)?, &format!("{at}.segments"))?,
@@ -445,13 +465,18 @@ fn parse_shape(v: &JsonValue, at: &str) -> Result<Shape, String> {
         "lathe_shell" => {
             check_keys(
                 b,
-                &["origin", "axis", "up", "meridian", "wall", "segments", "steps"],
+                &[
+                    "origin", "axis", "up", "meridian", "wall", "segments", "steps",
+                ],
                 at,
             )?;
             let axis = vec3(req(b, "axis", at)?, at)?;
             ShapeKind::LatheShell {
                 origin: vec3(req(b, "origin", at)?, at)?,
-                up: b.get("up").map(|u| vec3(u, at)).unwrap_or(Ok(default_up(axis)))?,
+                up: b
+                    .get("up")
+                    .map(|u| vec3(u, at))
+                    .unwrap_or(Ok(default_up(axis)))?,
                 axis,
                 meridian: parse_stations(req(b, "meridian", at)?, &format!("{at}.meridian"))?,
                 wall: num(req(b, "wall", at)?, &format!("{at}.wall"))?,
@@ -491,13 +516,13 @@ fn parse_shape(v: &JsonValue, at: &str) -> Result<Shape, String> {
                 path: parse_path(req(b, "path", at)?, &format!("{at}.path"))?,
                 profile: parse_profile(req(b, "profile", at)?, &format!("{at}.profile"))?,
                 up: vec3(req(b, "up", at)?, &format!("{at}.up"))?,
-                roll_deg: b
-                    .get("roll_deg")
-                    .map(|r| num(r, at))
-                    .unwrap_or(Ok(0.0))?,
+                roll_deg: b.get("roll_deg").map(|r| num(r, at)).unwrap_or(Ok(0.0))?,
                 closed: b
                     .get("closed")
-                    .map(|c| c.as_bool().map_err(|_| format!("{at}.closed: expected true/false")))
+                    .map(|c| {
+                        c.as_bool()
+                            .map_err(|_| format!("{at}.closed: expected true/false"))
+                    })
                     .unwrap_or(Ok(false))?,
             }
         }
@@ -512,7 +537,11 @@ fn parse_shape(v: &JsonValue, at: &str) -> Result<Shape, String> {
                 check_keys(co, &["rotate"], &at)?;
                 let at = format!("{at}.rotate");
                 let ro = obj(r, &at)?;
-                check_keys(ro, &["origin", "axis", "count", "start_deg", "step_deg"], &at)?;
+                check_keys(
+                    ro,
+                    &["origin", "axis", "count", "start_deg", "step_deg"],
+                    &at,
+                )?;
                 let count = match Count::parse(req(ro, "count", &at)?, &format!("{at}.count"))? {
                     Count::Lit(n) if n <= 512 => n,
                     _ => return Err(format!("{at}.count: expected an integer in 1..=512")),
@@ -524,7 +553,10 @@ fn parse_shape(v: &JsonValue, at: &str) -> Result<Shape, String> {
                         .unwrap_or(Ok([0.0; 3]))?,
                     axis: vec3(req(ro, "axis", &at)?, &at)?,
                     count,
-                    start_deg: ro.get("start_deg").map(|v| num(v, &at)).unwrap_or(Ok(0.0))?,
+                    start_deg: ro
+                        .get("start_deg")
+                        .map(|v| num(v, &at))
+                        .unwrap_or(Ok(0.0))?,
                     step_deg: ro
                         .get("step_deg")
                         .map(|v| num(v, &at))
@@ -622,7 +654,11 @@ fn parse_rig(v: &JsonValue) -> Result<RigRecipe, String> {
         .map(|(i, c)| {
             let at = format!("rig.clips[{i}]");
             let co = obj(c, &at)?;
-            check_keys(co, &["name", "fps", "frames", "looping", "tracks", "events"], &at)?;
+            check_keys(
+                co,
+                &["name", "fps", "frames", "looping", "tracks", "events"],
+                &at,
+            )?;
             let name = string(req(co, "name", &at)?, &at)?;
             let int = |k: &str| -> Result<u32, String> {
                 match Count::parse(req(co, k, &at)?, &format!("{at}.{k}"))? {
@@ -725,7 +761,10 @@ fn parse_rig(v: &JsonValue) -> Result<RigRecipe, String> {
                 frames: int("frames")?,
                 looping: co
                     .get("looping")
-                    .map(|l| l.as_bool().map_err(|_| format!("{at}.looping: expected true/false")))
+                    .map(|l| {
+                        l.as_bool()
+                            .map_err(|_| format!("{at}.looping: expected true/false"))
+                    })
                     .unwrap_or(Ok(false))?,
                 tracks,
                 events,
@@ -747,7 +786,16 @@ impl Recipe {
         let o = obj(&doc, "recipe")?;
         check_keys(
             o,
-            &["schema", "name", "summary", "detail", "materials", "parts", "sockets", "rig"],
+            &[
+                "schema",
+                "name",
+                "summary",
+                "detail",
+                "materials",
+                "parts",
+                "sockets",
+                "rig",
+            ],
             "recipe",
         )?;
         let schema = string(req(o, "schema", "recipe")?, "recipe.schema")?;
@@ -778,7 +826,10 @@ impl Recipe {
 
         let mut materials = Vec::new();
         let mut mat_index = BTreeMap::new();
-        for (i, m) in arr(req(o, "materials", "recipe")?, "materials")?.iter().enumerate() {
+        for (i, m) in arr(req(o, "materials", "recipe")?, "materials")?
+            .iter()
+            .enumerate()
+        {
             let at = format!("materials[{i}]");
             let mo = obj(m, &at)?;
             check_keys(mo, &["name", "base_color", "metallic", "roughness"], &at)?;
@@ -786,14 +837,18 @@ impl Recipe {
             identifier(&mname, &at)?;
             let bc = arr(req(mo, "base_color", &at)?, &format!("{at}.base_color"))?;
             if bc.len() != 3 && bc.len() != 4 {
-                return Err(format!("{at}.base_color: expected [r, g, b] or [r, g, b, a]"));
+                return Err(format!(
+                    "{at}.base_color: expected [r, g, b] or [r, g, b, a]"
+                ));
             }
             let mut base_color = [1.0f32; 4];
             for (k, c) in bc.iter().enumerate() {
                 base_color[k] = num(c, &format!("{at}.base_color"))?;
             }
             let unit = |k: &str, d: f32| -> Result<f32, String> {
-                mo.get(k).map(|v| num(v, &format!("{at}.{k}"))).unwrap_or(Ok(d))
+                mo.get(k)
+                    .map(|v| num(v, &format!("{at}.{k}")))
+                    .unwrap_or(Ok(d))
             };
             mat_index.insert(mname.clone(), materials.len());
             materials.push(Material {
@@ -811,7 +866,11 @@ impl Recipe {
         for (i, p) in arr(req(o, "parts", "recipe")?, "parts")?.iter().enumerate() {
             let at = format!("parts[{i}]");
             let po = obj(p, &at)?;
-            check_keys(po, &["name", "material", "role", "attachment", "shapes"], &at)?;
+            check_keys(
+                po,
+                &["name", "material", "role", "attachment", "shapes"],
+                &at,
+            )?;
             let pname = string(req(po, "name", &at)?, &at)?;
             identifier(&pname, &at)?;
             let mref = string(req(po, "material", &at)?, &at)?;
@@ -860,7 +919,15 @@ impl Recipe {
                 let so = obj(sv, &at)?;
                 check_keys(
                     so,
-                    &["name", "attachment", "position", "forward", "left", "up", "description"],
+                    &[
+                        "name",
+                        "attachment",
+                        "position",
+                        "forward",
+                        "left",
+                        "up",
+                        "description",
+                    ],
                     &at,
                 )?;
                 let sock = Socket {
@@ -870,9 +937,18 @@ impl Recipe {
                         .map(|a| string(a, &at))
                         .unwrap_or(Ok("root".to_string()))?,
                     position: vec3(req(so, "position", &at)?, &at)?,
-                    forward: so.get("forward").map(|v| vec3(v, &at)).unwrap_or(Ok([1.0, 0.0, 0.0]))?,
-                    left: so.get("left").map(|v| vec3(v, &at)).unwrap_or(Ok([0.0, 1.0, 0.0]))?,
-                    up: so.get("up").map(|v| vec3(v, &at)).unwrap_or(Ok([0.0, 0.0, 1.0]))?,
+                    forward: so
+                        .get("forward")
+                        .map(|v| vec3(v, &at))
+                        .unwrap_or(Ok([1.0, 0.0, 0.0]))?,
+                    left: so
+                        .get("left")
+                        .map(|v| vec3(v, &at))
+                        .unwrap_or(Ok([0.0, 1.0, 0.0]))?,
+                    up: so
+                        .get("up")
+                        .map(|v| vec3(v, &at))
+                        .unwrap_or(Ok([0.0, 0.0, 1.0]))?,
                     description: so
                         .get("description")
                         .map(|d| string(d, &at))
@@ -974,7 +1050,9 @@ impl Recipe {
         }
         for k in used {
             if !self.detail_game.contains_key(&k) {
-                return Err(format!("detail key '{k}' is used but not defined in detail.game/master"));
+                return Err(format!(
+                    "detail key '{k}' is used but not defined in detail.game/master"
+                ));
             }
         }
         Ok(())
@@ -987,7 +1065,11 @@ impl Recipe {
         match c {
             Count::Lit(n) => *n,
             Count::Key(k) => {
-                let t = if master { &self.detail_master } else { &self.detail_game };
+                let t = if master {
+                    &self.detail_master
+                } else {
+                    &self.detail_game
+                };
                 t[k] // checked at parse time
             }
         }
@@ -1009,10 +1091,9 @@ impl Recipe {
     fn stations(&self, items: &[StationItem], master: bool) -> Vec<[f32; 2]> {
         let mut out: Vec<[f32; 2]> = Vec::new();
         let mut push = |p: [f32; 2]| {
-            if out
-                .last()
-                .map_or(true, |q| (q[0] - p[0]).abs() > 1e-6 || (q[1] - p[1]).abs() > 1e-6)
-            {
+            if out.last().map_or(true, |q| {
+                (q[0] - p[0]).abs() > 1e-6 || (q[1] - p[1]).abs() > 1e-6
+            }) {
                 out.push(p);
             }
         };

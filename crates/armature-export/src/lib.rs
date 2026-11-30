@@ -110,9 +110,11 @@ pub fn glb_with_unit_scale(glb: &[u8], map_units_per_unit: f32) -> Result<Vec<u8
         return Err("unexpected GLB scene layout (not written by Armature?)".into());
     }
     let s = 1.0 / map_units_per_unit;
-    let mut text = json
-        .trim_end()
-        .replacen(&old_scene, &format!(r#""scenes":[{{"nodes":[{node_count}]}}]"#), 1);
+    let mut text = json.trim_end().replacen(
+        &old_scene,
+        &format!(r#""scenes":[{{"nodes":[{node_count}]}}]"#),
+        1,
+    );
     // Armature writes the top-level node array straight after the scene list.
     let marker = format!(r#""scenes":[{{"nodes":[{node_count}]}}],"nodes":["#);
     let nodes_at = text
@@ -2222,7 +2224,9 @@ mod unit_scale_tests {
         let sc = unit["scale"].as_arr().unwrap();
         assert!((sc[0].as_f64().unwrap() - 1.0 / 32.0).abs() < 1e-9);
         assert_eq!(unit["children"].as_arr().unwrap().len(), n_in);
-        let roots = b.as_obj().unwrap()["scenes"].as_arr().unwrap()[0].as_obj().unwrap()["nodes"]
+        let roots = b.as_obj().unwrap()["scenes"].as_arr().unwrap()[0]
+            .as_obj()
+            .unwrap()["nodes"]
             .as_arr()
             .unwrap()
             .iter()
