@@ -17,6 +17,7 @@ import hashlib
 import json
 import math
 import pathlib
+import platform
 import struct
 import subprocess
 import sys
@@ -227,6 +228,12 @@ def verify_sidecars_and_reports(artifacts_dir: pathlib.Path) -> None:
     anim_path = first_existing(artifacts_dir, ("animation.json", "animations.json"))
     motion_path = first_existing(artifacts_dir, ("motion_manifest.json", "motion_report.json"))
     pose_path = first_existing(artifacts_dir, ("pose_manifest.json", "pose_report.json"))
+    glb_files = sorted(artifacts_dir.glob("*.glb"))
+    found = [p for p in (rig_path, bind_path, anim_path, motion_path, pose_path) if p is not None]
+    require(
+        bool(found) or bool(glb_files),
+        f"{artifacts_dir}: no Wave 5 sidecars, reports or GLBs found; nothing was verified",
+    )
 
     if rig_path is not None:
         rig = json.loads(rig_path.read_text(encoding="utf-8"))
@@ -264,7 +271,7 @@ def verify_sidecars_and_reports(artifacts_dir: pathlib.Path) -> None:
         motion = json.loads(motion_path.read_text(encoding="utf-8"))
         intersections = motion.get("intersections", motion.get("intersection_count", -1))
         moving_min = float(motion.get("moving_min_distance", motion.get("moving_min", motion.get("min_moving_clearance", 0.0))))
-        static_min = float(motion.get("static_min_distance", motion.get("static_min", 0.1709)))
+        static_min = float(motion.get("static_min_distance", motion.get("static_min", 0.0)))
         require(intersections == 0, f"{motion_path.name} intersections = {intersections} (expected 0)")
         require(moving_min >= 0.25, f"{motion_path.name} moving_min {moving_min:.4f} u < 0.25 u gate")
         require(static_min >= 0.15, f"{motion_path.name} static_min {static_min:.4f} u < 0.15 u gate")
@@ -278,10 +285,31 @@ def verify_sidecars_and_reports(artifacts_dir: pathlib.Path) -> None:
         require(socket_drift <= 1e-4, f"{pose_path.name} socket_drift {socket_drift:.6e} > 1e-4")
         print(f"[PASS] {pose_path.name} drift gates (edge_drift = {edge_drift:.2e}, socket_drift = {socket_drift:.2e})")
 
-    for glb_file in sorted(artifacts_dir.glob("*.glb")):
+    for glb_file in glb_files:
         is_tex = "surface" in glb_file.name or "textured" in glb_file.name
         j_count = 6 if "helmet_cuirass" in glb_file.name else None
         verify_animated_glb(glb_file, expect_textured=is_tex, expected_joint_count=j_count)
+
+
+def verify_static_glbs(cli: pathlib.Path, repo_dir: pathlib.Path) -> None:
+    """Rebuild the four static GLBs and compare them with the frozen Wave 4 baseline.
+
+    The digests are per target: they are enforced on Linux x86_64 and only reported elsewhere.
+    """
+    strict = (platform.system(), platform.machine()) == ("Linux", "x86_64")
+    with tempfile.TemporaryDirectory() as d:
+        for key, (exp_bytes, exp_sha) in EXPECTED_STATIC_GLBS.items():
+            fixture, mode = key.split("_")
+            out = pathlib.Path(d) / f"{key}.glb"
+            cmd = [str(cli), "build", fixture, str(out)] + (["--master"] if mode == "master" else [])
+            subprocess.run(cmd, cwd=repo_dir, check=True, stdout=subprocess.DEVNULL)
+            got_bytes, got_sha = out.stat().st_size, sha256_hex(out)
+            if strict:
+                require(got_bytes == exp_bytes, f"static {key}: {got_bytes} B != frozen {exp_bytes} B")
+                require(got_sha == exp_sha, f"static {key}: sha256 {got_sha} != frozen {exp_sha}")
+                print(f"[PASS] static {key} byte-identical to the frozen baseline ({got_bytes:,} B)")
+            else:
+                print(f"[INFO] static {key} on {platform.system()} {platform.machine()}: {got_bytes:,} B sha256 {got_sha} (not enforced off Linux x86_64)")
 
 
 def run_repo_suite(repo_dir: pathlib.Path, out_dir: pathlib.Path) -> None:
@@ -297,6 +325,8 @@ def run_repo_suite(repo_dir: pathlib.Path, out_dir: pathlib.Path) -> None:
     cli = repo_dir / "target" / "release" / "armature-cli"
     if not cli.exists():
         cli = repo_dir / "target" / "release" / "armature"
+
+    verify_static_glbs(cli, repo_dir)
 
     with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as d2:
         run_cmd([str(cli), "rig", "helmet_cuirass", "--out", d1])

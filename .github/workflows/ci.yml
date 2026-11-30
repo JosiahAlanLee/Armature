@@ -34,9 +34,9 @@ jobs:
           rustc -vV
           cargo -vV
 
-      - name: Check formatting on Wave 2-4 owned crates
+      - name: Check formatting on Wave 2-5 owned crates
         if: matrix.toolchain == 'stable'
-        run: cargo fmt -p armature-geometry -p armature-render -p armature-surface -p armature-export -p armature-cli -- --check
+        run: cargo fmt -p armature-geometry -p armature-render -p armature-surface -p armature-rig -p armature-export -p armature-cli -- --check
 
       - name: Run workspace unit tests (offline + locked)
         run: cargo test --workspace --locked --offline
@@ -44,9 +44,9 @@ jobs:
       - name: Build release workspace binaries (offline + locked)
         run: cargo build --workspace --release --locked --offline
 
-      - name: Run strict Clippy on Wave 2-4 owned crates
+      - name: Run strict Clippy on Wave 2-5 owned crates
         if: matrix.toolchain == 'stable'
-        run: cargo clippy -p armature-geometry -p armature-render -p armature-surface -p armature-export -p armature-cli --no-deps --all-targets --locked --offline -- -D warnings
+        run: cargo clippy -p armature-geometry -p armature-render -p armature-surface -p armature-rig -p armature-export -p armature-cli --no-deps --all-targets --locked --offline -- -D warnings
 
       - name: Smoke-test CLI build, conditioning, comparison, surface pipeline, and byte determinism
         shell: bash
