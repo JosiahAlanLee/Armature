@@ -7,15 +7,15 @@ use armature_geometry::{
 };
 use armature_render::{
     compare::{compare_and_write_six_views, ComparisonConfig, FramingPolicy},
-    encode::render_and_write_conditioning,
+    encode::render_and_write_conditioning_with_fingerprint,
     ConditioningOptions, DepthPngRangeMode, FramingConfig, MaterialMaskSelection, RenderLimits,
 };
 use armature_surface::{
     bake_master_to_game, json::parse_json_bounded, load_bake_bundle, load_candidates_manifest,
-    load_surface_mesh_set, reproject_to_surface, synthesize_seamless_material_tile, unwrap_scene,
-    write_bake_bundle, write_reproject_bundle, write_synthetic_oracle_candidates,
-    write_unwrap_bundle, BakeConfig, MaterialTileSet, ReprojectConfig, SurfaceLimits, UnwrapConfig,
-    SURFACE_SCHEMA_V01,
+    load_surface_mesh_set, reproject::reproject_source_limits, reproject_to_surface,
+    scene_surface_fingerprint, synthesize_seamless_material_tile, unwrap_scene, write_bake_bundle,
+    write_reproject_bundle, write_synthetic_oracle_candidates_with_limits, write_unwrap_bundle,
+    BakeConfig, MaterialTileSet, ReprojectConfig, SurfaceLimits, UnwrapConfig, SURFACE_SCHEMA_V01,
 };
 use std::{
     env, fs,
@@ -49,6 +49,7 @@ Condition options:
   --no-material-palette         Omit opaque RGB8 material palette preview
   --no-depth-gray16             Omit shared-range Gray16 diffusion depth preview
   --depth-range <scene|clip>    Shared Gray16 depth range mode (default: scene)
+  --surface-source              Bind game conditioning to its geometry for external candidate reprojection
   --camera-normals              Emit opaque RGB8 camera-space normal preview
   --material-masks              Emit Gray8 mask for each material ID used in scene
   --material-mask-ids <csv>     Emit Gray8 masks for comma-separated 1-based IDs (e.g. 1,2)
@@ -168,6 +169,7 @@ struct ParsedConditionCmd {
     out_dir: PathBuf,
     size: u32,
     master: bool,
+    surface_source: bool,
     cond: ConditioningOptions,
     limits: RenderLimits,
 }
@@ -185,6 +187,7 @@ fn parse_condition_cmd(tail: &[String]) -> Result<ParsedConditionCmd, String> {
 
     let mut size = 1024u32;
     let mut master = false;
+    let mut surface_source = false;
     let mut cond = ConditioningOptions::default();
     let mut limits = RenderLimits::default();
     let mut saw_mask_flag = false;
@@ -192,6 +195,10 @@ fn parse_condition_cmd(tail: &[String]) -> Result<ParsedConditionCmd, String> {
     let mut i = 2usize;
     while i < tail.len() {
         match tail[i].as_str() {
+            "--surface-source" => {
+                surface_source = true;
+                i += 1;
+            }
             "--master" => {
                 master = true;
                 i += 1;
@@ -268,11 +275,16 @@ fn parse_condition_cmd(tail: &[String]) -> Result<ParsedConditionCmd, String> {
         }
     }
 
+    if surface_source && (master || cond.render.include_shader_proxies) {
+        return Err("--surface-source requires the game surface without shader proxies".into());
+    }
+
     Ok(ParsedConditionCmd {
         fixture,
         out_dir,
         size,
         master,
+        surface_source,
         cond,
         limits,
     })
@@ -284,6 +296,7 @@ pub(crate) fn run_condition_scene(
     size: u32,
     cond: &ConditioningOptions,
     limits: RenderLimits,
+    surface_source: bool,
 ) -> Result<(), String> {
     scene.validate(Limits::default())?;
     for p in &scene.parts {
@@ -294,7 +307,15 @@ pub(crate) fn run_condition_scene(
     let tris: usize = scene.parts.iter().map(|p| p.mesh.triangles.len()).sum();
     let mut cfg = FramingConfig::square(size);
     cfg.include_shader_proxies = cond.render.include_shader_proxies;
-    let stats = render_and_write_conditioning(out_dir, scene, &cfg, cond, limits)?;
+    let fingerprint = surface_source.then(|| scene_surface_fingerprint(scene));
+    let stats = render_and_write_conditioning_with_fingerprint(
+        out_dir,
+        scene,
+        &cfg,
+        cond,
+        limits,
+        fingerprint.as_deref(),
+    )?;
     let total_fg: usize = stats.iter().map(|(_, c, _)| *c).sum();
     println!(
         "{} parts; {} triangles; conditioned 6 views at {}x{} ({} foreground px) -> {}",
@@ -657,7 +678,16 @@ fn parse_and_run_reproject(tail: &[String]) -> Result<(), String> {
         None => None,
     };
 
+    let source_limits = reproject_source_limits(&surf, bake_opt.as_ref(), limits)?;
     let (cands, tiles_opt) = if procedural_only {
+        let tile_bytes = game_scene
+            .materials
+            .len()
+            .checked_mul(128 * 128 * 3)
+            .ok_or("procedural tile budget overflow")?;
+        if tile_bytes > source_limits.max_working_bytes {
+            return Err("procedural tiles exceed remaining max_working_bytes".into());
+        }
         let tiles = game_scene
             .materials
             .iter()
@@ -671,11 +701,22 @@ fn parse_and_run_reproject(tail: &[String]) -> Result<(), String> {
             }),
         )
     } else if let Some(ref odir) = emit_oracle_dir {
-        write_synthetic_oracle_candidates(odir, fixture, &game_scene, oracle_size)?;
-        load_candidates_manifest(&odir.join("candidates.json"), fixture, &game_scene, limits)?
+        write_synthetic_oracle_candidates_with_limits(
+            odir,
+            fixture,
+            &game_scene,
+            oracle_size,
+            source_limits,
+        )?;
+        load_candidates_manifest(
+            &odir.join("candidates.json"),
+            fixture,
+            &game_scene,
+            source_limits,
+        )?
     } else {
         let cpath = candidates_json.unwrap();
-        load_candidates_manifest(&cpath, fixture, &game_scene, limits)?
+        load_candidates_manifest(&cpath, fixture, &game_scene, source_limits)?
     };
 
     let reproj = reproject_to_surface(
@@ -687,6 +728,7 @@ fn parse_and_run_reproject(tail: &[String]) -> Result<(), String> {
         &ReprojectConfig::default(),
         limits,
     )?;
+    drop((cands, tiles_opt, bake_opt));
     write_reproject_bundle(&out_dir, &surf, &reproj, limits)?;
 
     let obs: usize = reproj.part_reports.iter().map(|r| r.observed_texels).sum();
@@ -869,6 +911,7 @@ pub(crate) fn run_args(args: &[String]) -> Result<(), String> {
                 parsed.size,
                 &parsed.cond,
                 parsed.limits,
+                parsed.surface_source,
             )
         }
         "compare" => parse_and_run_compare(&args[1..]),
@@ -1028,8 +1071,24 @@ mod tests {
         let cond_excl = ConditioningOptions::default();
         let mut cond_incl = ConditioningOptions::default();
         cond_incl.render.include_shader_proxies = true;
-        run_condition_scene(&synth, &p_excl, 64, &cond_excl, RenderLimits::default()).unwrap();
-        run_condition_scene(&synth, &p_incl, 64, &cond_incl, RenderLimits::default()).unwrap();
+        run_condition_scene(
+            &synth,
+            &p_excl,
+            64,
+            &cond_excl,
+            RenderLimits::default(),
+            false,
+        )
+        .unwrap();
+        run_condition_scene(
+            &synth,
+            &p_incl,
+            64,
+            &cond_incl,
+            RenderLimits::default(),
+            false,
+        )
+        .unwrap();
         assert_ne!(
             fs::read(p_excl.join("front_depth.f32")).unwrap(),
             fs::read(p_incl.join("front_depth.f32")).unwrap()
@@ -1195,6 +1254,85 @@ mod tests {
     }
 
     #[test]
+    fn wave4_external_sources_require_matching_conditioning_and_enforce_budget() {
+        let root = env::temp_dir().join(format!("armature_cli_w4_sources_{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let source = root.join("source");
+        let manifest = root.join("candidates.json");
+        let fixture = build_validated_fixture("helmet", false).unwrap();
+        run_args(&svec(&[
+            "condition",
+            "helmet",
+            source.to_str().unwrap(),
+            "--size",
+            "256",
+            "--surface-source",
+        ]))
+        .unwrap();
+        let source_path = source.join("conditioning_manifest.json");
+        let source_text = fs::read_to_string(&source_path).unwrap();
+        let fp = scene_surface_fingerprint(&fixture);
+        let hash = armature_surface::sha256_hex(source_text.as_bytes());
+        let ppm = armature_surface::encode_ppm_p6(256, 256, &vec![[64; 3]; 256 * 256]).unwrap();
+        fs::write(root.join("albedo.ppm"), ppm).unwrap();
+
+        let source_json = parse_json_bounded(&source_text).unwrap();
+        assert_eq!(source_json.req_str("topology_fingerprint").unwrap(), fp);
+        let views = source_json.as_obj().unwrap()["views"].as_arr().unwrap();
+        let candidate = |name: &str, extra: &str| {
+            format!(
+                r#"{{"view":"{name}","image":"albedo.ppm","format":"ppm","color_space":"srgb","width":256,"height":256{extra}}}"#
+            )
+        };
+        let all_views = views
+            .iter()
+            .map(|v| candidate(v.req_str("view").unwrap(), ""))
+            .collect::<Vec<_>>()
+            .join(",");
+        let manifest_with = |views: &str, fp: &str, hash: &str| {
+            format!(
+                r#"{{"schema":"armature.candidates.v0.1","fixture":"helmet",
+                "topology_fingerprint":"{fp}","conditioning_manifest":"source/conditioning_manifest.json",
+                "conditioning_manifest_sha256":"{hash}","views":[{views}]}}"#
+            )
+        };
+        let load = |limits| load_candidates_manifest(&manifest, "helmet", &fixture, limits);
+        let defaults = SurfaceLimits::default();
+
+        fs::write(&manifest, manifest_with(&all_views, &fp, &hash)).unwrap();
+        assert_eq!(load(defaults).unwrap().0.len(), 6);
+        let small = SurfaceLimits {
+            max_working_bytes: 8 * 1024 * 1024,
+            ..defaults
+        };
+        assert!(load(small)
+            .unwrap_err()
+            .contains("exceeds max_working_bytes"));
+
+        let shifted = candidate(
+            "front",
+            r#","camera":{"center":[0,4,84],"from_direction":[1,0,0],"up":[0,0,1],
+                "pixel_size":0.1,"sensor_offset":24,"near":0.5,"far":48}"#,
+        );
+        fs::write(&manifest, manifest_with(&shifted, &fp, &hash)).unwrap();
+        assert!(load(defaults)
+            .unwrap_err()
+            .contains("camera does not match source"));
+        let one_view = candidate("front", "");
+        fs::write(&manifest, manifest_with(&one_view, &fp, "stale")).unwrap();
+        assert!(load(defaults).unwrap_err().contains("SHA-256 mismatch"));
+        fs::write(
+            &manifest,
+            manifest_with(&one_view, &fp, &hash)
+                .replace(&format!(r#""topology_fingerprint":"{fp}","#), ""),
+        )
+        .unwrap();
+        assert!(load(defaults).unwrap_err().contains("topology_fingerprint"));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn wave4_cli_unwrap_bake_reproject_surface_build_determinism_and_budget_gates() {
         let root = env::temp_dir().join(format!("armature_cli_w4_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -1297,6 +1435,22 @@ mod tests {
             fs::read(&glb_full_b).unwrap(),
             "textured GLB export must be byte-repeatable"
         );
+
+        // A corrupt texture cannot replace an existing exported GLB.
+        let original_glb = fs::read(&glb_full_a).unwrap();
+        let mut corrupt_png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        corrupt_png.resize(32, 0);
+        fs::write(surf_oracle.join("base_color.png"), corrupt_png).unwrap();
+        let error = run_args(&svec(&[
+            "build",
+            "helmet",
+            glb_full_a.to_str().unwrap(),
+            "--surface",
+            surf_oracle.to_str().unwrap(),
+        ]))
+        .unwrap_err();
+        assert!(error.contains("invalid 'base_color.png'"));
+        assert_eq!(fs::read(&glb_full_a).unwrap(), original_glb);
 
         // Negative gates: mismatched fixture, unwrap-only dir passed to --surface, and tiny memory budget rejected!
         assert!(run_args(&svec(&[

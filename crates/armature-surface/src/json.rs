@@ -1,6 +1,6 @@
 //! Bounded, zero-dependency structural JSON parser and safe relative path validator (`W4-S6`).
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fs::File, io::Read, path::Path};
 
 pub const MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_JSON_DEPTH: usize = 20;
@@ -97,6 +97,20 @@ impl JsonValue {
             arr[2].as_f64()? as f32,
         ])
     }
+}
+
+pub(crate) fn read_json_text(path: &Path, max_bytes: usize) -> Result<String, String> {
+    let limit = max_bytes.min(MAX_JSON_BYTES);
+    let file =
+        File::open(path).map_err(|err| format!("failed to open '{}': {err}", path.display()))?;
+    let mut text = String::new();
+    file.take(limit as u64 + 1)
+        .read_to_string(&mut text)
+        .map_err(|err| format!("failed to read '{}': {err}", path.display()))?;
+    if text.len() > limit {
+        return Err(format!("JSON '{}' exceeds {limit} bytes", path.display()));
+    }
+    Ok(text)
 }
 
 pub fn parse_json_bounded(src: &str) -> Result<JsonValue, String> {

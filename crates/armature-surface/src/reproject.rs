@@ -5,20 +5,29 @@
 
 use crate::bake::{dilate_rgb8_within_charts, BakeOutputs};
 use crate::contract::{len3, normalize3, SurfaceLimits, SurfaceMeshSet, SURFACE_SCHEMA_V01};
-use crate::hash::scene_surface_fingerprint;
+use crate::hash::{scene_surface_fingerprint, sha256_hex};
 use crate::image_io::{
     encode_ppm_p6, linear_to_srgb_rgb8, load_bounded_rgb_image, rgb_u8_to_linear,
     synthesize_seamless_material_tile, ColorSpace, RgbImage,
 };
-use crate::json::{parse_json_bounded, validate_safe_rel_path};
+use crate::json::{parse_json_bounded, read_json_text, validate_safe_rel_path, JsonValue};
 use armature_core::{cross, dot, sub, Role, Scene, Vec3};
-use armature_render::encode::{png_gray8, png_rgb8, publish_staged_dir};
-use armature_render::{render_view, Camera, CullMode, RenderLimits, RenderOptions, RenderPass};
+use armature_render::encode::{png_gray8, png_rgb8, publish_staged_dir, publish_staged_oracle_dir};
+use armature_render::{
+    estimate_working_set_bytes, render_view, Camera, CullMode, RenderLimits, RenderOptions,
+    RenderPass,
+};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
 pub const CANDIDATES_SCHEMA_V01: &str = "armature.candidates.v0.1";
+const ORACLE_SOURCE_SCHEMA: &str = "armature.oracle_source.v0.1";
+const SOURCE_RENDER_OPTIONS: RenderOptions = RenderOptions {
+    include_shader_proxies: false,
+    flat_color: false,
+    cull_mode: CullMode::Back,
+};
 
 /// Coverage classification per texel (`W4-S4` & `11.2` — fallback is NEVER counted as observed!).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,8 +136,10 @@ pub fn compute_ndotl_shading_correlation(img: &RgbImage, pass: &RenderPass) -> (
         [-0.45, 0.65, 0.61],
     ];
 
-    let mut lums = Vec::new();
-    let mut cam_nrms = Vec::new();
+    let mut count = 0usize;
+    let mut lum_sum = 0.0;
+    let mut lum_sq_sum = 0.0;
+    let mut probe_sums = [[0.0f64; 3]; 6];
     for (idx, &sil) in pass.silhouette.iter().enumerate() {
         if sil == 0 {
             continue;
@@ -138,53 +149,140 @@ pub fn compute_ndotl_shading_correlation(img: &RgbImage, pass: &RenderPass) -> (
             continue;
         }
         let lin = rgb_u8_to_linear(img.pixels[idx], img.color_space);
-        let y_lum = 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+        let lum = f64::from(0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]);
         let nc = [dot(nw, right), dot(nw, up), dot(nw, to_cam)];
-        lums.push(y_lum);
-        cam_nrms.push(nc);
+        count += 1;
+        lum_sum += lum;
+        lum_sq_sum += lum * lum;
+        for (stats, light) in probe_sums.iter_mut().zip(probes) {
+            let x = f64::from(dot(nc, light).max(0.0));
+            stats[0] += x;
+            stats[1] += x * x;
+            stats[2] += x * lum;
+        }
     }
-    if lums.len() < 16 {
+    if count < 16 {
         return (0.0, 0.0);
     }
-    let n = lums.len() as f64;
-    let mean_y = lums.iter().map(|&v| f64::from(v)).sum::<f64>() / n;
-    let var_y: f64 = lums
-        .iter()
-        .map(|&v| {
-            let d = f64::from(v) - mean_y;
-            d * d
-        })
-        .sum();
-    if var_y <= 1e-10 {
-        return (0.0, mean_y as f32);
-    }
-
+    let n = count as f64;
+    let mean_y = lum_sum / n;
+    let var_y = lum_sq_sum - lum_sum * mean_y;
     let mut max_corr = 0.0f32;
-    for l_dir in probes {
-        let mut xs = Vec::with_capacity(cam_nrms.len());
-        for nc in &cam_nrms {
-            xs.push((nc[0] * l_dir[0] + nc[1] * l_dir[1] + nc[2] * l_dir[2]).max(0.0));
+    if var_y > 1e-10 {
+        for [sum, squared, cross] in probe_sums {
+            let var_x = squared - sum * (sum / n);
+            if var_x > 1e-10 {
+                let cov = cross - sum * mean_y;
+                max_corr = max_corr.max((cov.abs() / (var_x * var_y).sqrt()) as f32);
+            }
         }
-        let mean_x = xs.iter().map(|&v| f64::from(v)).sum::<f64>() / n;
-        let var_x: f64 = xs
-            .iter()
-            .map(|&v| {
-                let d = f64::from(v) - mean_x;
-                d * d
-            })
-            .sum();
-        if var_x <= 1e-10 {
-            continue;
-        }
-        let cov: f64 = lums
-            .iter()
-            .zip(xs.iter())
-            .map(|(&yv, &xv)| (f64::from(yv) - mean_y) * (f64::from(xv) - mean_x))
-            .sum();
-        let r = (cov / (var_x * var_y).sqrt()).abs() as f32;
-        max_corr = max_corr.max(r);
     }
-    (max_corr, mean_y as f32)
+    (max_corr.min(1.0), mean_y as f32)
+}
+
+fn read_candidate_camera(view: &JsonValue, width: u32, height: u32) -> Result<Camera, String> {
+    Camera::from_look(
+        view.req_vec3("center")?,
+        view.req_vec3("from_direction")?,
+        view.req_vec3("up")?,
+        view.req_f64("pixel_size")? as f32,
+        width,
+        height,
+        view.req_f64("sensor_offset")? as f32,
+        view.req_f64("near")? as f32,
+        view.req_f64("far")? as f32,
+    )
+}
+
+fn load_source_cameras(
+    manifest: &JsonValue,
+    base_dir: &Path,
+    fingerprint: &str,
+    limits: SurfaceLimits,
+) -> Result<BTreeMap<String, Camera>, String> {
+    let rel = manifest.req_str("conditioning_manifest")?;
+    validate_safe_rel_path(rel)?;
+    let text = read_json_text(&base_dir.join(rel), limits.max_working_bytes)?;
+    if sha256_hex(text.as_bytes()) != manifest.req_str("conditioning_manifest_sha256")? {
+        return Err("source conditioning manifest SHA-256 mismatch".into());
+    }
+    let source = parse_json_bounded(&text)?;
+    let oracle = match source.req_str("schema")? {
+        ORACLE_SOURCE_SCHEMA => true,
+        "armature.conditioning.v0.2" => {
+            if source
+                .as_obj()?
+                .get("options")
+                .ok_or("conditioning manifest missing options")?
+                .as_obj()?
+                .get("include_shader_proxies")
+                != Some(&JsonValue::Bool(false))
+            {
+                return Err("source conditioning must exclude shader proxies".into());
+            }
+            false
+        }
+        _ => return Err("unsupported source conditioning schema".into()),
+    };
+    if source.req_str("topology_fingerprint")? != fingerprint {
+        return Err("conditioning topology_fingerprint does not match receiver geometry".into());
+    }
+    let views = source
+        .as_obj()?
+        .get("views")
+        .ok_or("conditioning manifest missing views")?
+        .as_arr()?;
+    if views.is_empty() || views.len() > 32 {
+        return Err("conditioning source must contain 1 to 32 views".into());
+    }
+    let mut cameras = BTreeMap::new();
+    for view in views {
+        let name = view.req_str("view")?;
+        let width = view.req_u32("width")?;
+        let height = view.req_u32("height")?;
+        let camera = if oracle {
+            read_candidate_camera(
+                view.as_obj()?
+                    .get("camera")
+                    .ok_or("oracle view missing camera")?,
+                width,
+                height,
+            )?
+        } else {
+            Camera::from_look(
+                view.req_vec3("center")?,
+                view.req_vec3("toward_camera")?,
+                view.req_vec3("up_hint")?,
+                view.req_f64("pixel_size")? as f32,
+                width,
+                height,
+                view.req_f64("sensor_distance")? as f32,
+                view.req_f64("near")? as f32,
+                view.req_f64("far")? as f32,
+            )?
+        };
+        if cameras.insert(name.to_owned(), camera).is_some() {
+            return Err(format!("duplicate source conditioning view '{name}'"));
+        }
+    }
+    Ok(cameras)
+}
+
+fn charge_working_bytes(
+    used: &mut usize,
+    bytes: usize,
+    limits: SurfaceLimits,
+) -> Result<(), String> {
+    *used = used
+        .checked_add(bytes)
+        .ok_or("reproject working budget overflow")?;
+    if *used > limits.max_working_bytes {
+        return Err(format!(
+            "reproject estimated working set ({} B) exceeds max_working_bytes ({} B)",
+            *used, limits.max_working_bytes
+        ));
+    }
+    Ok(())
 }
 
 /// Parse and validate an external `candidates.json` (`armature.candidates.v0.1`) against `receiver_scene` (`W4-S4`).
@@ -195,8 +293,7 @@ pub fn load_candidates_manifest(
     limits: SurfaceLimits,
 ) -> Result<(Vec<CandidateView>, Option<MaterialTileSet>), String> {
     let base_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
-    let json_text = fs::read_to_string(manifest_path)
-        .map_err(|e| format!("failed to read '{}': {e}", manifest_path.display()))?;
+    let json_text = read_json_text(manifest_path, limits.max_working_bytes)?;
     let root = parse_json_bounded(&json_text)?;
     let schema = root.req_str("schema")?;
     if schema != CANDIDATES_SCHEMA_V01 {
@@ -220,11 +317,23 @@ pub fn load_candidates_manifest(
 
     let obj = root.as_obj()?;
     let mut views_out = Vec::new();
+    let mut retained_bytes = 0usize;
     if let Some(views_arr) = obj.get("views") {
         let arr = views_arr.as_arr()?;
         if arr.len() > 32 {
             return Err("excessive candidate view count (> 32)".into());
         }
+        let source_cameras = if arr.is_empty() {
+            BTreeMap::new()
+        } else {
+            if root.req_str("topology_fingerprint")? != expected_fp {
+                return Err(
+                    "candidates topology_fingerprint does not match receiver geometry".into(),
+                );
+            }
+            load_source_cameras(&root, base_dir, &expected_fp, limits)?
+        };
+        let mut seen_names = std::collections::BTreeSet::new();
         for v_item in arr {
             let v_obj = v_item.as_obj()?;
             let name = v_item.req_str("view")?.to_string();
@@ -243,46 +352,77 @@ pub fn load_candidates_manifest(
                 return Err(format!("invalid candidate weight on view '{name}'"));
             }
 
-            let cam_val = v_obj
-                .get("camera")
-                .ok_or_else(|| format!("missing 'camera' object on view '{name}'"))?;
-            let center = cam_val.req_vec3("center")?;
-            let from_dir = cam_val.req_vec3("from_direction")?;
-            let up_hint = cam_val.req_vec3("up")?;
-            let pixel_size = cam_val.req_f64("pixel_size")? as f32;
-            let sensor_offset = cam_val.req_f64("sensor_offset")? as f32;
-            let near = cam_val.req_f64("near")? as f32;
-            let far = cam_val.req_f64("far")? as f32;
-
-            let cam = Camera::from_look(
-                center,
-                from_dir,
-                up_hint,
-                pixel_size,
-                width,
-                height,
-                sensor_offset,
-                near,
-                far,
+            let cam = *source_cameras.get(&name).ok_or_else(|| {
+                format!("candidate view '{name}' is absent from source conditioning")
+            })?;
+            if !seen_names.insert(name.clone()) {
+                return Err(format!("duplicate candidate view '{name}'"));
+            }
+            if (width, height) != (cam.width, cam.height) {
+                return Err(format!(
+                    "candidate view '{name}' dimensions do not match source conditioning"
+                ));
+            }
+            if let Some(declared) = v_obj.get("camera") {
+                let declared = read_candidate_camera(declared, width, height)?;
+                let differs =
+                    |a: f32, b: f32| (a - b).abs() > (a.abs().max(b.abs()) * 1e-7).max(1e-6);
+                if declared
+                    .center
+                    .into_iter()
+                    .zip(cam.center)
+                    .chain(declared.up.into_iter().zip(cam.up))
+                    .chain(declared.toward_camera.into_iter().zip(cam.toward_camera))
+                    .chain([
+                        (declared.pixel_size, cam.pixel_size),
+                        (declared.sensor_distance, cam.sensor_distance),
+                        (declared.near, cam.near),
+                        (declared.far, cam.far),
+                    ])
+                    .any(|(a, b)| differs(a, b))
+                {
+                    return Err(format!(
+                        "candidate view '{name}' camera does not match source conditioning"
+                    ));
+                }
+            }
+            if width > limits.max_atlas_size || height > limits.max_atlas_size {
+                return Err(format!(
+                    "candidate view '{name}' dimensions exceed surface limit"
+                ));
+            }
+            let render_limits =
+                RenderLimits::default().with_max_working_bytes(limits.max_working_bytes);
+            let estimate = estimate_working_set_bytes(
+                (width, height),
+                (1, 0),
+                None,
+                SOURCE_RENDER_OPTIONS,
+                0,
+                render_limits,
             )?;
+            let image_bytes = estimate
+                .pixels_per_view
+                .checked_mul(3)
+                .ok_or("candidate image byte overflow")?;
+            let view_bytes = estimate
+                .retained_pass_bytes
+                .checked_add(image_bytes)
+                .ok_or("candidate view byte overflow")?;
+            charge_working_bytes(&mut retained_bytes, view_bytes, limits)?;
+            // The render pass is allocated after decoding. Its reservation can cover the input file.
+            let input_budget =
+                limits.max_working_bytes - (retained_bytes - estimate.retained_pass_bytes);
             let img = load_bounded_rgb_image(
                 &base_dir.join(img_rel),
                 fmt,
                 cs,
                 Some((width, height)),
-                limits.max_candidate_bytes,
+                limits.max_candidate_bytes.min(input_budget),
                 limits.max_atlas_size,
             )?;
-            let geom_pass = render_view(
-                receiver_scene,
-                &cam,
-                RenderOptions {
-                    include_shader_proxies: false,
-                    flat_color: false,
-                    cull_mode: CullMode::Back,
-                },
-                RenderLimits::default(),
-            )?;
+            let geom_pass =
+                render_view(receiver_scene, &cam, SOURCE_RENDER_OPTIONS, render_limits)?;
             let (max_corr, mean_lum) = compute_ndotl_shading_correlation(&img, &geom_pass);
             views_out.push(CandidateView {
                 name,
@@ -318,7 +458,9 @@ pub fn load_candidates_manifest(
                     fmt,
                     cs,
                     None,
-                    limits.max_candidate_bytes,
+                    limits
+                        .max_candidate_bytes
+                        .min((limits.max_working_bytes - retained_bytes) / 2),
                     limits.max_atlas_size,
                 )?;
                 if tile_img.width != tile_img.height {
@@ -327,8 +469,10 @@ pub fn load_candidates_manifest(
                         m.name, tile_img.width, tile_img.height
                     ));
                 }
+                charge_working_bytes(&mut retained_bytes, tile_img.pixels.len() * 3, limits)?;
                 tiles.push(tile_img);
             } else {
+                charge_working_bytes(&mut retained_bytes, 128 * 128 * 3, limits)?;
                 tiles.push(synthesize_seamless_material_tile(
                     &m.name,
                     m.base_color,
@@ -470,6 +614,37 @@ fn sample_view_guarded(
     )
 }
 
+/// Reserve the receiver atlas and retained bake buffers before loading the source images.
+pub fn reproject_source_limits(
+    surf: &SurfaceMeshSet,
+    bake: Option<&BakeOutputs>,
+    mut limits: SurfaceLimits,
+) -> Result<SurfaceLimits, String> {
+    let size = surf.atlas_size as usize;
+    let mut bytes = 0;
+    // The raster, both RGB outputs, and gutter scratch peak in different phases.
+    charge_working_bytes(
+        &mut bytes,
+        size.checked_mul(size)
+            .and_then(|pixels| pixels.checked_mul(36))
+            .ok_or("reproject atlas byte overflow")?,
+        limits,
+    )?;
+    if let Some(bake) = bake {
+        for bytes_used in [
+            bake.normal_rgb8.capacity() * 3,
+            bake.orm_rgb8.capacity() * 3,
+            bake.height_f32.capacity() * 4,
+            bake.validity_gray8.capacity(),
+            bake.incompatible_gray8.capacity(),
+        ] {
+            charge_working_bytes(&mut bytes, bytes_used, limits)?;
+        }
+    }
+    limits.max_working_bytes -= bytes;
+    Ok(limits)
+}
+
 /// Reproject multi-view candidates (and/or seamless material tiles) onto `surf`, measure & repair
 /// same-material 3D seams, and combine with optional `bake` normal/ORM maps (`W4-S4`).
 pub fn reproject_to_surface(
@@ -492,16 +667,35 @@ pub fn reproject_to_surface(
     let sf = surf.atlas_size as f32;
     let px_count = s.checked_mul(s).ok_or("atlas pixel overflow")?;
 
-    let cand_px_bytes: usize = candidates.iter().map(|c| c.image.pixels.len() * 12).sum();
-    let est_bytes = px_count
-        .checked_mul(28)
-        .and_then(|b| b.checked_add(cand_px_bytes))
-        .ok_or("reproject working budget overflow")?;
-    if est_bytes > limits.max_working_bytes {
-        return Err(format!(
-            "reproject estimated working set ({est_bytes} B) exceeds max_working_bytes ({} B)",
-            limits.max_working_bytes
-        ));
+    let source_limits = reproject_source_limits(surf, bake, limits)?;
+    let mut working_bytes = 0usize;
+    for candidate in candidates {
+        let pass = &candidate.geom_pass;
+        for (count, element_bytes) in [
+            (candidate.image.pixels.capacity(), 3),
+            (pass.depth.capacity(), 4),
+            (pass.normals.capacity(), 12),
+            (pass.material_id.capacity(), 4),
+            (pass.silhouette.capacity(), 1),
+            (pass.flat_color.as_ref().map_or(0, Vec::capacity), 4),
+        ] {
+            charge_working_bytes(
+                &mut working_bytes,
+                count
+                    .checked_mul(element_bytes)
+                    .ok_or("candidate buffer byte overflow")?,
+                source_limits,
+            )?;
+        }
+    }
+    if let Some(tiles) = material_tiles {
+        for tile in &tiles.tiles {
+            charge_working_bytes(
+                &mut working_bytes,
+                tile.pixels.capacity() * 3,
+                source_limits,
+            )?;
+        }
     }
 
     let mut linear_atlas = vec![[0.02f32, 0.022, 0.028]; px_count];
@@ -767,15 +961,6 @@ pub fn reproject_to_surface(
         .iter()
         .map(|&c| linear_to_srgb_rgb8(c))
         .collect();
-    dilate_rgb8_within_charts(
-        &mut pre_repair_srgb,
-        &chart_owner,
-        &valid_seed,
-        surf.atlas_size,
-        surf.padding_texels,
-        false,
-    );
-
     let seam_pairs = collect_same_material_seam_texel_pairs(scene, surf, &chart_owner);
     let seam_mae_before = compute_seam_linear_mae(&linear_atlas, &seam_pairs);
 
@@ -790,11 +975,24 @@ pub fn reproject_to_surface(
         );
     }
     let seam_mae_after = compute_seam_linear_mae(&linear_atlas, &seam_pairs);
+    let seam_sample_pairs = seam_pairs.len();
 
     let mut final_srgb: Vec<[u8; 3]> = linear_atlas
         .iter()
         .map(|&c| linear_to_srgb_rgb8(c))
         .collect();
+    drop(linear_atlas);
+    drop(mat_owner);
+    drop(seam_pairs);
+    dilate_rgb8_within_charts(
+        &mut pre_repair_srgb,
+        &chart_owner,
+        &valid_seed,
+        surf.atlas_size,
+        surf.padding_texels,
+        false,
+    );
+
     dilate_rgb8_within_charts(
         &mut final_srgb,
         &chart_owner,
@@ -833,7 +1031,7 @@ pub fn reproject_to_surface(
         coverage_class,
         confidence_gray8,
         disagreement_gray8,
-        seam_sample_pairs: seam_pairs.len(),
+        seam_sample_pairs,
         seam_rgb_mae_before: seam_mae_before,
         seam_rgb_mae_after: seam_mae_after,
         view_audits,
@@ -1399,15 +1597,73 @@ pub fn write_synthetic_oracle_candidates(
     scene: &Scene,
     view_size: u32,
 ) -> Result<(), String> {
-    fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
-    let cfg = armature_render::FramingConfig::square(view_size);
-    let ropts = RenderOptions::default();
-    let cams = armature_render::six_view_cameras(scene, &cfg, RenderLimits::default())?;
+    write_synthetic_oracle_candidates_with_limits(
+        out_dir,
+        fixture_name,
+        scene,
+        view_size,
+        SurfaceLimits::default(),
+    )
+}
 
+pub fn write_synthetic_oracle_candidates_with_limits(
+    out_dir: &Path,
+    fixture_name: &str,
+    scene: &Scene,
+    view_size: u32,
+    limits: SurfaceLimits,
+) -> Result<(), String> {
+    if view_size > limits.max_atlas_size {
+        return Err("oracle view dimensions exceed surface limit".into());
+    }
+    let render_limits = RenderLimits::default().with_max_working_bytes(limits.max_working_bytes);
+    let estimate = estimate_working_set_bytes(
+        (view_size, view_size),
+        (1, 0),
+        None,
+        SOURCE_RENDER_OPTIONS,
+        0,
+        render_limits,
+    )?;
+    let mut retained_bytes = 0;
+    // Six retained views, each with a 21-byte render pass and a three-byte RGB image per pixel.
+    let view_bytes = estimate
+        .pixels_per_view
+        .checked_mul(3)
+        .and_then(|image_bytes| image_bytes.checked_add(estimate.bytes_per_render_pass))
+        .and_then(|bytes| bytes.checked_mul(6))
+        .ok_or("oracle view bytes overflow")?;
+    charge_working_bytes(&mut retained_bytes, view_bytes, limits)?;
+    let tile_bytes = scene
+        .materials
+        .len()
+        .checked_mul(128 * 128 * 3)
+        .ok_or("oracle tile bytes overflow")?;
+    charge_working_bytes(&mut retained_bytes, tile_bytes, limits)?;
+
+    publish_staged_oracle_dir(out_dir, |stage| {
+        write_oracle_bundle(stage, fixture_name, scene, view_size, render_limits)
+    })
+}
+
+fn write_oracle_bundle(
+    out_dir: &Path,
+    fixture_name: &str,
+    scene: &Scene,
+    view_size: u32,
+    render_limits: RenderLimits,
+) -> Result<(), String> {
+    let cfg = armature_render::FramingConfig::square(view_size);
+    let cams = armature_render::six_view_cameras(scene, &cfg, render_limits)?;
+
+    let mut files = vec![
+        "candidates.json".to_owned(),
+        "source_conditioning.json".to_owned(),
+    ];
     let mut views_json = Vec::new();
     for (cv, cam) in &cams {
         let slug = cv.slug();
-        let pass = render_view(scene, cam, ropts, RenderLimits::default())?;
+        let pass = render_view(scene, cam, SOURCE_RENDER_OPTIONS, render_limits)?;
         let mut pixels = vec![[16u8, 18, 22]; (view_size * view_size) as usize];
         for y in 0..view_size {
             for x in 0..view_size {
@@ -1427,6 +1683,7 @@ pub fn write_synthetic_oracle_candidates(
         let ppm_name = format!("{slug}_albedo.ppm");
         let ppm_bytes = encode_ppm_p6(view_size, view_size, &pixels)?;
         fs::write(out_dir.join(&ppm_name), ppm_bytes).map_err(|e| e.to_string())?;
+        files.push(ppm_name.clone());
         let from_dir = cam.toward_camera;
         views_json.push(format!(
             concat!(
@@ -1438,7 +1695,7 @@ pub fn write_synthetic_oracle_candidates(
                 "      \"width\": {w},\n",
                 "      \"height\": {h},\n",
                 "      \"weight\": 1.0,\n",
-                "      \"camera\": {{\"center\": [{cx:.6}, {cy:.6}, {cz:.6}], \"from_direction\": [{fx:.6}, {fy:.6}, {fz:.6}], \"up\": [{ux:.6}, {uy:.6}, {uz:.6}], \"pixel_size\": {ps:.8}, \"sensor_offset\": {so:.6}, \"near\": {nr:.6}, \"far\": {fr:.6}}}\n",
+                "      \"camera\": {{\"center\": [{cx}, {cy}, {cz}], \"from_direction\": [{fx}, {fy}, {fz}], \"up\": [{ux}, {uy}, {uz}], \"pixel_size\": {ps}, \"sensor_offset\": {so}, \"near\": {nr}, \"far\": {fr}}}\n",
                 "    }}"
             ),
             slug = slug,
@@ -1470,16 +1727,25 @@ pub fn write_synthetic_oracle_candidates(
             encode_ppm_p6(tile.width, tile.height, &tile.pixels)?,
         )
         .map_err(|e| e.to_string())?;
+        files.push(t_name.clone());
         tile_entries.push(format!(r#""{}": "{}""#, m.name, t_name));
     }
 
     let fp = scene_surface_fingerprint(scene);
+    let views = views_json.join(",\n");
+    let source = format!(
+        r#"{{"schema":"{ORACLE_SOURCE_SCHEMA}","topology_fingerprint":"{fp}","views":[{views}]}}"#
+    );
+    let source_hash = sha256_hex(source.as_bytes());
+    fs::write(out_dir.join("source_conditioning.json"), source).map_err(|e| e.to_string())?;
     let cand_manifest = format!(
         concat!(
             "{{\n",
             "  \"schema\": \"{schema}\",\n",
             "  \"fixture\": \"{fixture}\",\n",
             "  \"topology_fingerprint\": \"{fp}\",\n",
+            "  \"conditioning_manifest\": \"source_conditioning.json\",\n",
+            "  \"conditioning_manifest_sha256\": \"{source_hash}\",\n",
             "  \"palette_albedo_note\": \"Conditioning palette luminance governs CLIP-guided init brightness (r=0.999); candidates are lighting-free sRGB base-color proposals.\",\n",
             "  \"material_tiles\": {{\"format\": \"ppm\", \"color_space\": \"srgb\", \"texels_per_unit\": 16.0, \"by_material\": {{{tiles}}}}},\n",
             "  \"views\": [\n{views}\n  ]\n",
@@ -1489,16 +1755,50 @@ pub fn write_synthetic_oracle_candidates(
         fixture = fixture_name,
         fp = fp,
         tiles = tile_entries.join(", "),
-        views = views_json.join(",\n"),
+        views = views,
+        source_hash = source_hash,
     );
     fs::write(out_dir.join("candidates.json"), cand_manifest).map_err(|e| e.to_string())?;
-    Ok(())
+    let files_json = files
+        .iter()
+        .map(|name| format!(r#""{name}""#))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let ownership =
+        format!("{{\n  \"schema\": \"armature.oracle.v0.1\",\n  \"files\": [{files_json}]\n}}\n");
+    fs::write(out_dir.join("oracle_manifest.json"), ownership).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::unwrap::{unwrap_scene, UnwrapConfig};
+
+    #[test]
+    fn oracle_refuses_artist_inputs_and_replaces_only_its_own_bundle() {
+        let scene = armature_geometry::helmet(false).unwrap();
+        let root =
+            std::env::temp_dir().join(format!("armature_oracle_ownership_{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let manifest = root.join("candidates.json");
+        let image = root.join("front_albedo.ppm");
+        fs::write(&manifest, b"artist provenance").unwrap();
+        fs::write(&image, b"artist texture").unwrap();
+        let run = || write_synthetic_oracle_candidates(&root, "helmet", &scene, 32);
+        assert!(run().unwrap_err().contains("refusing to replace"));
+        assert_eq!(fs::read(&manifest).unwrap(), b"artist provenance");
+        assert_eq!(fs::read(&image).unwrap(), b"artist texture");
+        fs::remove_file(&manifest).unwrap();
+        fs::remove_file(&image).unwrap();
+        run().unwrap();
+        let generated = fs::read(&manifest).unwrap();
+        run().unwrap();
+        assert_eq!(fs::read(&manifest).unwrap(), generated);
+        fs::write(root.join("artist_notes.txt"), b"notes").unwrap();
+        assert!(run().unwrap_err().contains("refusing to replace"));
+        assert_eq!(fs::read(&manifest).unwrap(), generated);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn analytic_oracle_accuracy_occluded_interior_bad_inputs_and_baked_shading_audit() {

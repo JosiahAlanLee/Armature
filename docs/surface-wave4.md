@@ -32,6 +32,36 @@ Wave 4 introduces `crates/armature-surface` (depending only on `armature-core` a
   - Unobserved/occluded texels (`CoverageClass::MaterialTileFallback = 2`, amber in `coverage_palette.png`) are filled via smooth rest-space triplanar projection (`|n|^4` blend) of per-material seamless tiles (`--candidates` `material_tiles` or `--procedural` tile-only mode) and are **never** counted as `observed` (`4/5`).
   - Shared 3D smooth edges split across UV charts within the same material undergo bounded `3 px` inward sparse consensus feathering (`base_color_pre_repair.png` vs `base_color.png`).
 
+### External candidate registration
+
+Generate the game-mesh conditioning inputs with `armature condition helmet input/conditioning --size 512 --surface-source`. Keep the original `conditioning_manifest.json` beside or below the directory holding `candidates.json`. The manifest records the receiving surface fingerprint and the projection cameras. Bind the candidate manifest to its exact bytes with SHA-256. For example:
+
+```json
+{
+  "schema": "armature.candidates.v0.1",
+  "fixture": "helmet",
+  "topology_fingerprint": "<copy from conditioning_manifest.json>",
+  "conditioning_manifest": "conditioning/conditioning_manifest.json",
+  "conditioning_manifest_sha256": "<SHA-256 of the conditioning manifest file>",
+  "views": [
+    {
+      "view": "front",
+      "image": "front_albedo.ppm",
+      "format": "ppm",
+      "color_space": "srgb",
+      "width": 512,
+      "height": 512
+    }
+  ]
+}
+```
+
+Declare each view by the source view name. The source camera is authoritative. An optional inline camera must agree with it. Keep the same pixel grid through diffusion and export. The manifest records camera and geometry provenance. A dimension-preserving image edit that moves the subject within the frame requires external alignment review.
+
+Use a dedicated `--emit-oracle` directory. The oracle stages its files and accepts a new directory, an empty directory, or an earlier oracle bundle with its generated ownership manifest. Existing candidate directories without that marker are refused. Keep edited inputs in a separate candidate directory.
+
+The reprojection buffer estimate reserves the atlas and retained bake maps before loading candidates, then accounts for RGB images, depth, normals, material IDs, silhouettes, and tiles. Textured GLB export checks the three atlas dimensions and validates their PNG chunks, checksums, and scanlines using Armature's non-interlaced RGB8 stored/fixed DEFLATE subset.
+
 ## 3. Acceptance Evidence & Production `2048²` Telemetry (`W4-S7`, `11.1`, `11.6`)
 
 Verified offline (`--locked --offline`) on Linux `6.12.105+` `x86_64` (`Intel(R) Xeon(R) Platinum 8481C`, 2 vCPUs, `7.8 GiB` RAM) under **both** `rustc 1.75.0 (82e1608df 2023-12-21)` and `rustc 1.100.1 (20ddd0171 2026-11-25)`: **`38/38` workspace unit and integration tests pass** (`0` warnings under strict `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check`). Local Apple Silicon and Windows legs were not executed in this Linux sandbox; CI cancelled runs are not treated as passing.

@@ -144,14 +144,6 @@ pub struct TexturedGlbInput<'a> {
     pub orm_png: &'a [u8],
 }
 
-fn check_png_sig(name: &str, bytes: &[u8]) -> Result<(), String> {
-    const SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
-    if bytes.len() < 32 || bytes[0..8] != SIG {
-        return Err(format!("invalid embedded PNG signature for '{name}'"));
-    }
-    Ok(())
-}
-
 /// Opt-in Wave 4 textured GLB 2.0 exporter (`W4-S5`, `11.4`, `11.5`).
 ///
 /// Material binding rule:
@@ -170,9 +162,18 @@ pub fn glb_textured(
 ) -> Result<Vec<u8>, String> {
     scene.validate(limits)?;
     input.surface.validate(scene, surf_limits)?;
-    check_png_sig("base_color.png", input.base_color_png)?;
-    check_png_sig("normal.png", input.normal_png)?;
-    check_png_sig("orm.png", input.orm_png)?;
+    for (name, png) in [
+        ("base_color.png", input.base_color_png),
+        ("normal.png", input.normal_png),
+        ("orm.png", input.orm_png),
+    ] {
+        armature_render::encode::validate_rgb8_atlas_png(
+            png,
+            input.surface.atlas_size,
+            surf_limits.max_working_bytes,
+        )
+        .map_err(|err| format!("invalid '{name}': {err}"))?;
+    }
 
     let mut bin: Vec<u8> = Vec::new();
     let mut views: Vec<String> = Vec::new();
@@ -630,6 +631,28 @@ mod tests {
             SurfaceLimits::default(),
         )
         .unwrap();
+
+        let wrong_size = png_rgb8(1, 1, &[[128, 128, 255]]).unwrap();
+        let mut bad_crc = base_png.clone();
+        bad_crc[29] ^= 1;
+        for (png, message) in [
+            (&wrong_size, "do not match atlas"),
+            (&bad_crc, "CRC mismatch"),
+        ] {
+            let err = glb_textured(
+                &helmet,
+                &TexturedGlbInput {
+                    surface: &surf,
+                    base_color_png: png,
+                    normal_png: &norm_png,
+                    orm_png: &orm_png,
+                },
+                Limits::default(),
+                SurfaceLimits::default(),
+            )
+            .unwrap_err();
+            assert!(err.contains(message), "{err}");
+        }
 
         // Independent binary GLB 2.0 structural & accessor validation:
         let read_u32 =

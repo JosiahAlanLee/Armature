@@ -1,8 +1,8 @@
 //! Bounded raw/PPM P6 image interchange codecs, sRGB/linear color helpers, and deterministic
 //! seamless material-tile synthesis for offline tests & fallback projection (`W4-S4`, `11.2`, `11.3`).
 
-use std::fs;
 use std::path::Path;
+use std::{fs::File, io::Read};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColorSpace {
@@ -146,6 +146,16 @@ pub fn decode_ppm_p6(
     max_dim: u32,
     max_pixels: usize,
 ) -> Result<RgbImage, String> {
+    decode_ppm_p6_with_expected_dims(bytes, color_space, max_dim, max_pixels, None)
+}
+
+fn decode_ppm_p6_with_expected_dims(
+    bytes: &[u8],
+    color_space: ColorSpace,
+    max_dim: u32,
+    max_pixels: usize,
+    expected_dims: Option<(u32, u32)>,
+) -> Result<RgbImage, String> {
     if bytes.len() < 11 || &bytes[0..2] != b"P6" || !bytes[2].is_ascii_whitespace() {
         return Err("invalid PPM P6 magic header (expected 'P6' followed by whitespace)".into());
     }
@@ -189,6 +199,13 @@ pub fn decode_ppm_p6(
             "PPM dimensions {width}x{height} invalid or exceed max_dim {max_dim}"
         ));
     }
+    if let Some((w, h)) = expected_dims {
+        if (width, height) != (w, h) {
+            return Err(format!(
+                "PPM dimensions {width}x{height} do not match camera {w}x{h}"
+            ));
+        }
+    }
     if maxval != 255 {
         return Err(format!(
             "unsupported PPM maxval {maxval}: expected 8-bit 255"
@@ -231,8 +248,15 @@ pub fn load_bounded_rgb_image(
     max_file_bytes: usize,
     max_dim: u32,
 ) -> Result<RgbImage, String> {
-    let meta = fs::metadata(path)
-        .map_err(|e| format!("failed to stat candidate image '{}': {e}", path.display()))?;
+    let file = File::open(path)
+        .map_err(|e| format!("failed to open candidate image '{}': {e}", path.display()))?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err(format!(
+            "candidate image '{}' is not a regular file",
+            path.display()
+        ));
+    }
     let file_len = usize::try_from(meta.len()).map_err(|_| "candidate file too large")?;
     if file_len > max_file_bytes {
         return Err(format!(
@@ -240,11 +264,27 @@ pub fn load_bounded_rgb_image(
             path.display()
         ));
     }
-    let bytes = fs::read(path)
+    let mut bytes = Vec::with_capacity(file_len);
+    file.take(file_len as u64)
+        .read_to_end(&mut bytes)
         .map_err(|e| format!("failed to read candidate image '{}': {e}", path.display()))?;
-    let max_pixels = (max_dim as usize) * (max_dim as usize);
+    if bytes.len() != file_len {
+        return Err(format!(
+            "candidate image '{}' changed size while reading",
+            path.display()
+        ));
+    }
+    let max_pixels = (max_dim as usize)
+        .checked_mul(max_dim as usize)
+        .ok_or("candidate pixel limit overflow")?;
     let img = match format {
-        "ppm" => decode_ppm_p6(&bytes, color_space, max_dim, max_pixels)?,
+        "ppm" => decode_ppm_p6_with_expected_dims(
+            &bytes,
+            color_space,
+            max_dim,
+            max_pixels,
+            expected_dims,
+        )?,
         "rgb8" => {
             let (w, h) =
                 expected_dims.ok_or("raw 'rgb8' format requires explicit width and height")?;

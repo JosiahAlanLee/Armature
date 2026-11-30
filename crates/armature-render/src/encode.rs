@@ -914,117 +914,7 @@ pub fn decode_material_id_png_with_limits(
     png_bytes: &[u8],
     limits: DecodeLimits,
 ) -> Result<(u32, u32, Vec<u32>), String> {
-    if png_bytes.len() > limits.max_compressed_bytes {
-        return Err("PNG input exceeds max_compressed_bytes".into());
-    }
-    if png_bytes.len() < 33 || png_bytes.get(0..8) != Some(PNG_SIG.as_slice()) {
-        return Err("invalid or truncated PNG signature".into());
-    }
-
-    let mut pos = 8usize;
-    let mut header: Option<(u32, u32, usize, usize)> = None; // (width, height, stride, expected_decomp)
-    let mut idat = Vec::new();
-    let mut saw_iend = false;
-
-    while pos < png_bytes.len() {
-        let len_bytes: [u8; 4] = png_bytes
-            .get(pos..pos + 4)
-            .and_then(|s| s.try_into().ok())
-            .ok_or("truncated PNG chunk length")?;
-        let len =
-            usize::try_from(u32::from_be_bytes(len_bytes)).map_err(|_| "chunk len overflow")?;
-        let chunk_end = pos
-            .checked_add(12)
-            .and_then(|p| p.checked_add(len))
-            .ok_or("PNG chunk offset overflow")?;
-        if chunk_end > png_bytes.len() {
-            return Err("truncated PNG chunk payload".into());
-        }
-
-        let tag = &png_bytes[pos + 4..pos + 8];
-        let body = &png_bytes[pos + 8..pos + 8 + len];
-        let crc_bytes: [u8; 4] = png_bytes[pos + 8 + len..chunk_end]
-            .try_into()
-            .map_err(|_| "missing PNG chunk CRC")?;
-        let expected_crc = u32::from_be_bytes(crc_bytes);
-        if crc32(&png_bytes[pos + 4..pos + 8 + len]) != expected_crc {
-            return Err("PNG chunk CRC mismatch".into());
-        }
-
-        if pos == 8 && tag != b"IHDR" {
-            return Err("first PNG chunk must be IHDR".into());
-        }
-
-        match tag {
-            b"IHDR" => {
-                if header.is_some() || len != 13 {
-                    return Err("duplicate or invalid-length IHDR chunk".into());
-                }
-                let w = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
-                let h = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
-                if w == 0 || h == 0 {
-                    return Err("PNG dimensions must be non-zero".into());
-                }
-                if w > limits.max_width || h > limits.max_height {
-                    return Err("PNG dimensions exceed DecodeLimits".into());
-                }
-                if body[8] != 8 || body[9] != 6 || body[10] != 0 || body[11] != 0 || body[12] != 0 {
-                    return Err("unsupported PNG format (expected non-interlaced RGBA8)".into());
-                }
-                let wu = usize::try_from(w).map_err(|_| "PNG width overflow")?;
-                let hu = usize::try_from(h).map_err(|_| "PNG height overflow")?;
-                let pixels = wu.checked_mul(hu).ok_or("PNG pixel count overflow")?;
-                if pixels > limits.max_pixels {
-                    return Err("PNG pixel count exceeds DecodeLimits".into());
-                }
-                let stride = wu.checked_mul(4).ok_or("PNG stride overflow")?;
-                let expected_decomp = stride
-                    .checked_add(1)
-                    .and_then(|s1| s1.checked_mul(hu))
-                    .ok_or("PNG decompressed byte count overflow")?;
-                if expected_decomp > limits.max_decompressed_bytes {
-                    return Err("PNG decompressed byte size exceeds DecodeLimits".into());
-                }
-                header = Some((w, h, stride, expected_decomp));
-            }
-            b"IDAT" => {
-                if header.is_none() {
-                    return Err("IDAT chunk precedes IHDR".into());
-                }
-                let next_idat = idat
-                    .len()
-                    .checked_add(len)
-                    .ok_or("cumulative IDAT byte overflow")?;
-                if next_idat > limits.max_compressed_bytes {
-                    return Err("cumulative IDAT size exceeds DecodeLimits".into());
-                }
-                idat.extend_from_slice(body);
-            }
-            b"IEND" => {
-                if len != 0 {
-                    return Err("non-empty IEND chunk".into());
-                }
-                if chunk_end != png_bytes.len() {
-                    return Err("trailing bytes after IEND chunk".into());
-                }
-                saw_iend = true;
-            }
-            _ => {
-                if (tag[0] & 0x20) == 0 {
-                    return Err("unsupported critical PNG chunk".into());
-                }
-            }
-        }
-        pos = chunk_end;
-    }
-
-    let (width, height, stride, expected_decomp) = header.ok_or("missing IHDR chunk in PNG")?;
-    if !saw_iend || idat.is_empty() {
-        return Err("incomplete PNG (missing IDAT or IEND)".into());
-    }
-
-    let decompressed =
-        zlib_decompress_bounded(&idat, expected_decomp, limits.max_decompressed_bytes)?;
+    let (width, height, stride, decompressed) = read_png_scanlines(png_bytes, 6, limits)?;
     let bpp = 4usize;
     let hu = height as usize;
     let raw_len = stride.checked_mul(hu).ok_or("PNG raw output overflow")?;
@@ -1065,6 +955,171 @@ pub fn decode_material_id_png_with_limits(
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
     Ok((width, height, ids))
+}
+
+/// Verify a square Armature RGB8 atlas, including its bounded stored/fixed DEFLATE payload.
+pub fn validate_rgb8_atlas_png(
+    png_bytes: &[u8],
+    atlas_size: u32,
+    max_working_bytes: usize,
+) -> Result<(), String> {
+    let size = atlas_size as usize;
+    let pixels = size
+        .checked_mul(size)
+        .ok_or("PNG atlas pixel count overflow")?;
+    let scanline_bytes = pixels
+        .checked_mul(3)
+        .and_then(|n| n.checked_add(size))
+        .ok_or("PNG atlas byte count overflow")?;
+    let compressed_budget = max_working_bytes
+        .checked_sub(scanline_bytes)
+        .ok_or("PNG atlas scanlines exceed working memory budget")?;
+    let (width, height, _, _) = read_png_scanlines(
+        png_bytes,
+        2,
+        DecodeLimits {
+            max_width: atlas_size,
+            max_height: atlas_size,
+            max_pixels: pixels,
+            max_compressed_bytes: compressed_budget,
+            max_decompressed_bytes: scanline_bytes,
+        },
+    )?;
+    if (width, height) != (atlas_size, atlas_size) {
+        return Err(format!(
+            "PNG dimensions {width}x{height} do not match atlas {atlas_size}x{atlas_size}"
+        ));
+    }
+    Ok(())
+}
+
+/// Return scanlines including their filter byte. Validation does not need to expand filtered pixels.
+fn read_png_scanlines(
+    png_bytes: &[u8],
+    color_type: u8,
+    limits: DecodeLimits,
+) -> Result<(u32, u32, usize, Vec<u8>), String> {
+    let bpp = if color_type == 2 { 3 } else { 4 };
+    if png_bytes.len() > limits.max_compressed_bytes {
+        return Err("PNG input exceeds max_compressed_bytes".into());
+    }
+    if png_bytes.len() < 33 || png_bytes.get(0..8) != Some(PNG_SIG.as_slice()) {
+        return Err("invalid or truncated PNG signature".into());
+    }
+
+    let mut pos = 8usize;
+    let mut header: Option<(u32, u32, usize, usize)> = None; // (width, height, stride, expected_decomp)
+    let mut idat = Vec::new();
+    let mut saw_iend = false;
+    let mut idat_ended = false;
+
+    while pos < png_bytes.len() {
+        let len_bytes: [u8; 4] = png_bytes
+            .get(pos..pos + 4)
+            .and_then(|s| s.try_into().ok())
+            .ok_or("truncated PNG chunk length")?;
+        let len =
+            usize::try_from(u32::from_be_bytes(len_bytes)).map_err(|_| "chunk len overflow")?;
+        let chunk_end = pos
+            .checked_add(12)
+            .and_then(|p| p.checked_add(len))
+            .ok_or("PNG chunk offset overflow")?;
+        if chunk_end > png_bytes.len() {
+            return Err("truncated PNG chunk payload".into());
+        }
+
+        let tag = &png_bytes[pos + 4..pos + 8];
+        let body = &png_bytes[pos + 8..pos + 8 + len];
+        let crc_bytes: [u8; 4] = png_bytes[pos + 8 + len..chunk_end]
+            .try_into()
+            .map_err(|_| "missing PNG chunk CRC")?;
+        let expected_crc = u32::from_be_bytes(crc_bytes);
+        if crc32(&png_bytes[pos + 4..pos + 8 + len]) != expected_crc {
+            return Err("PNG chunk CRC mismatch".into());
+        }
+
+        if pos == 8 && tag != b"IHDR" {
+            return Err("first PNG chunk must be IHDR".into());
+        }
+
+        if !idat.is_empty() && tag != b"IDAT" {
+            idat_ended = true;
+        }
+        match tag {
+            b"IHDR" => {
+                if header.is_some() || len != 13 {
+                    return Err("duplicate or invalid-length IHDR chunk".into());
+                }
+                let w = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+                let h = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
+                if w == 0 || h == 0 {
+                    return Err("PNG dimensions must be non-zero".into());
+                }
+                if w > limits.max_width || h > limits.max_height {
+                    return Err("PNG dimensions exceed DecodeLimits".into());
+                }
+                if body[8..] != [8, color_type, 0, 0, 0] {
+                    return Err("unsupported PNG format for this Armature pass".into());
+                }
+                let wu = usize::try_from(w).map_err(|_| "PNG width overflow")?;
+                let hu = usize::try_from(h).map_err(|_| "PNG height overflow")?;
+                let pixels = wu.checked_mul(hu).ok_or("PNG pixel count overflow")?;
+                if pixels > limits.max_pixels {
+                    return Err("PNG pixel count exceeds DecodeLimits".into());
+                }
+                let stride = wu.checked_mul(bpp).ok_or("PNG stride overflow")?;
+                let expected_decomp = stride
+                    .checked_add(1)
+                    .and_then(|s1| s1.checked_mul(hu))
+                    .ok_or("PNG decompressed byte count overflow")?;
+                if expected_decomp > limits.max_decompressed_bytes {
+                    return Err("PNG decompressed byte size exceeds DecodeLimits".into());
+                }
+                header = Some((w, h, stride, expected_decomp));
+            }
+            b"IDAT" => {
+                if header.is_none() || idat_ended {
+                    return Err("IDAT chunks must follow IHDR and be consecutive".into());
+                }
+                let next_idat = idat
+                    .len()
+                    .checked_add(len)
+                    .ok_or("cumulative IDAT byte overflow")?;
+                if next_idat > limits.max_compressed_bytes {
+                    return Err("cumulative IDAT size exceeds DecodeLimits".into());
+                }
+                idat.try_reserve_exact(len).map_err(|err| err.to_string())?;
+                idat.extend_from_slice(body);
+            }
+            b"IEND" => {
+                if len != 0 {
+                    return Err("non-empty IEND chunk".into());
+                }
+                if chunk_end != png_bytes.len() {
+                    return Err("trailing bytes after IEND chunk".into());
+                }
+                saw_iend = true;
+            }
+            _ => {
+                if (tag[0] & 0x20) == 0 {
+                    return Err("unsupported critical PNG chunk".into());
+                }
+            }
+        }
+        pos = chunk_end;
+    }
+
+    let (width, height, stride, expected_decomp) = header.ok_or("missing IHDR chunk in PNG")?;
+    if !saw_iend || idat.is_empty() {
+        return Err("incomplete PNG (missing IDAT or IEND)".into());
+    }
+
+    let decompressed =
+        zlib_decompress_bounded(&idat, expected_decomp, limits.max_decompressed_bytes)?;
+    if decompressed.chunks_exact(stride + 1).any(|row| row[0] > 4) {
+        return Err("invalid PNG scanline filter byte".into());
+    }
+    Ok((width, height, stride, decompressed))
 }
 
 pub(crate) fn fmt_v3(v: [f32; 3]) -> String {
@@ -1134,6 +1189,17 @@ pub fn build_conditioning_manifest_json(
     palette: Option<&[[u8; 3]]>,
     depth_quant: Option<&SharedDepthQuantization>,
     views: &[ViewConditioningSummary],
+) -> String {
+    build_conditioning_manifest(scene, cond, palette, depth_quant, views, None)
+}
+
+fn build_conditioning_manifest(
+    scene: &Scene,
+    cond: &ConditioningOptions,
+    palette: Option<&[[u8; 3]]>,
+    depth_quant: Option<&SharedDepthQuantization>,
+    views: &[ViewConditioningSummary],
+    topology_fingerprint: Option<&str>,
 ) -> String {
     let materials_json: Vec<String> = scene
         .materials
@@ -1290,6 +1356,7 @@ pub fn build_conditioning_manifest_json(
             "\n",
             r#"  "compatible_with": "armature.conditioning.v0.1","#,
             "\n",
+            "{fingerprint}",
             r#"  "world_contract": {{"#,
             r#""handedness": "right_handed", "axes": "X_forward_Y_left_Z_up", "#,
             r#""units": "map_units", "null_run_units_per_meter": 32.0, "#,
@@ -1330,6 +1397,9 @@ pub fn build_conditioning_manifest_json(
             r#"  "views": [{views}]"#,
             "\n}}\n"
         ),
+        fingerprint = topology_fingerprint
+            .map(|hash| format!("  \"topology_fingerprint\": \"{hash}\",\n"))
+            .unwrap_or_default(),
         proxy = cond.render.include_shader_proxies,
         flat = cond.render.flat_color,
         pal = cond.material_palette_png,
@@ -1466,7 +1536,7 @@ fn existing_output_dir(out_dir: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
-fn ensure_replaceable_bundle(dir: &Path) -> Result<(), String> {
+fn ensure_replaceable_bundle(dir: &Path, oracle: bool) -> Result<(), String> {
     let refuse = || {
         format!(
             "refusing to replace '{}': expected an empty directory or an Armature bundle containing only files listed in its manifest; choose a dedicated output directory",
@@ -1485,21 +1555,26 @@ fn ensure_replaceable_bundle(dir: &Path) -> Result<(), String> {
         return Ok(());
     }
 
-    if names.iter().any(|n| n == "surface_manifest.json") {
-        let json =
-            fs::read_to_string(dir.join("surface_manifest.json")).map_err(|err| err.to_string())?;
+    if oracle || names.iter().any(|n| n == "surface_manifest.json") {
+        let (manifest, expected_schema) = if oracle {
+            ("oracle_manifest.json", "armature.oracle.v0.1")
+        } else {
+            ("surface_manifest.json", "armature.surface.v0.1")
+        };
+        if !names.iter().any(|n| n == manifest) {
+            return Err(refuse());
+        }
+        let json = fs::read_to_string(dir.join(manifest)).map_err(|err| err.to_string())?;
         let schema = json
             .lines()
             .nth(1)
             .and_then(|line| line.trim().strip_prefix("\"schema\": \""))
             .and_then(|value| value.strip_suffix("\","));
-        if schema != Some("armature.surface.v0.1") {
-            return Err(refuse());
-        }
-        let allowlist = extract_structural_files_array(&json).ok_or_else(refuse)?;
-        if names
-            .iter()
-            .any(|name| name != "surface_manifest.json" && !allowlist.contains(name.as_str()))
+        let allowlist = extract_structural_files_array(&json, oracle).ok_or_else(refuse)?;
+        if schema != Some(expected_schema)
+            || names
+                .iter()
+                .any(|name| name != manifest && !allowlist.contains(name.as_str()))
         {
             return Err(refuse());
         }
@@ -1539,7 +1614,7 @@ fn ensure_replaceable_bundle(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn extract_structural_files_array(json: &str) -> Option<BTreeSet<&str>> {
+fn extract_structural_files_array(json: &str, oracle: bool) -> Option<BTreeSet<&str>> {
     let marker = "\"files\": [";
     let start = json.find(marker)? + marker.len();
     let rest = &json[start..];
@@ -1561,7 +1636,8 @@ fn extract_structural_files_array(json: &str) -> Option<BTreeSet<&str>> {
         let valid_ext = name.ends_with(".png")
             || name.ends_with(".f32")
             || name.ends_with(".bin")
-            || name.ends_with(".json");
+            || name.ends_with(".json")
+            || (oracle && name.ends_with(".ppm"));
         if !valid_chars || !valid_ext {
             return None;
         }
@@ -1604,6 +1680,22 @@ pub fn publish_staged_dir<T>(
     out_dir: &Path,
     write_fn: impl FnOnce(&Path) -> Result<T, String>,
 ) -> Result<T, String> {
+    publish_staged_bundle(out_dir, false, write_fn)
+}
+
+/// Publish synthetic candidate inputs only over an empty directory or a prior oracle bundle.
+pub fn publish_staged_oracle_dir<T>(
+    out_dir: &Path,
+    write_fn: impl FnOnce(&Path) -> Result<T, String>,
+) -> Result<T, String> {
+    publish_staged_bundle(out_dir, true, write_fn)
+}
+
+fn publish_staged_bundle<T>(
+    out_dir: &Path,
+    oracle: bool,
+    write_fn: impl FnOnce(&Path) -> Result<T, String>,
+) -> Result<T, String> {
     if out_dir.as_os_str().is_empty() {
         return Err("output directory path must not be empty".into());
     }
@@ -1621,7 +1713,7 @@ pub fn publish_staged_dir<T>(
     let target = parent.join(leaf);
     let out_dir = target.as_path();
     if existing_output_dir(out_dir)? {
-        ensure_replaceable_bundle(out_dir)?;
+        ensure_replaceable_bundle(out_dir, oracle)?;
     }
 
     fs::create_dir_all(parent).map_err(|e| format!("failed to create parent directory: {e}"))?;
@@ -1677,7 +1769,7 @@ pub fn publish_staged_dir<T>(
     if had_existing {
         fs::rename(out_dir, &backup_dir)
             .map_err(|err| format!("failed to move previous output directory aside: {err}"))?;
-        if let Err(err) = ensure_replaceable_bundle(&backup_dir) {
+        if let Err(err) = ensure_replaceable_bundle(&backup_dir, oracle) {
             return Err(staging.restore_previous(out_dir, err));
         }
     }
@@ -1806,6 +1898,23 @@ pub fn render_and_write_conditioning(
     cond: &ConditioningOptions,
     limits: RenderLimits,
 ) -> Result<[(CardinalView, usize, usize); 6], String> {
+    render_and_write_conditioning_with_fingerprint(out_dir, scene, cfg, cond, limits, None)
+}
+
+/// Stream conditioning with an optional caller-supplied receiver geometry SHA-256.
+pub fn render_and_write_conditioning_with_fingerprint(
+    out_dir: &Path,
+    scene: &Scene,
+    cfg: &FramingConfig,
+    cond: &ConditioningOptions,
+    limits: RenderLimits,
+    topology_fingerprint: Option<&str>,
+) -> Result<[(CardinalView, usize, usize); 6], String> {
+    if let Some(hash) = topology_fingerprint {
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("conditioning topology fingerprint must be a SHA-256 hex digest".into());
+        }
+    }
     scene.validate(limits.scene)?;
     let mask_ids = resolve_material_mask_ids(
         scene,
@@ -1866,12 +1975,13 @@ pub fn render_and_write_conditioning(
             summaries.push(summary);
         }
 
-        let manifest = build_conditioning_manifest_json(
+        let manifest = build_conditioning_manifest(
             scene,
             cond,
             palette.as_deref(),
             depth_quant.as_ref(),
             &summaries,
+            topology_fingerprint,
         );
         fs::write(stage_dir.join("conditioning_manifest.json"), manifest)
             .map_err(|e| e.to_string())?;

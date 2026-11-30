@@ -34,8 +34,9 @@ pub use image_io::{
 pub use reproject::{
     analytic_oracle_linear_rgb, compute_ndotl_shading_correlation, load_candidates_manifest,
     render_textured_view, reproject_to_surface, write_reproject_bundle,
-    write_synthetic_oracle_candidates, CandidateView, CoverageClass, MaterialTileSet,
-    ReprojectConfig, ReprojectOutputs, CANDIDATES_SCHEMA_V01,
+    write_synthetic_oracle_candidates, write_synthetic_oracle_candidates_with_limits,
+    CandidateView, CoverageClass, MaterialTileSet, ReprojectConfig, ReprojectOutputs,
+    CANDIDATES_SCHEMA_V01,
 };
 pub use unwrap::{
     build_uv_checker_rgb8, count_positive_area_uv_overlaps, load_surface_mesh_set,
