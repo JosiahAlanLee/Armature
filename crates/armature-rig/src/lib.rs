@@ -85,10 +85,7 @@ pub struct Mat4(pub [f32; 16]);
 
 impl Mat4 {
     pub const IDENTITY: Self = Self([
-        1.0, 0.0, 0.0, 0.0,
-        0.0, 1.0, 0.0, 0.0,
-        0.0, 0.0, 1.0, 0.0,
-        0.0, 0.0, 0.0, 1.0,
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
     ]);
 
     pub fn from_quat_translation(q: [f32; 4], t: [f32; 3]) -> Self {
@@ -149,26 +146,18 @@ impl Mat4 {
         let ity = -(m[4] * tx + m[5] * ty + m[6] * tz);
         let itz = -(m[8] * tx + m[9] * ty + m[10] * tz);
         Self([
-            m[0], m[4], m[8], 0.0,
-            m[1], m[5], m[9], 0.0,
-            m[2], m[6], m[10], 0.0,
-            itx, ity, itz, 1.0,
+            m[0], m[4], m[8], 0.0, m[1], m[5], m[9], 0.0, m[2], m[6], m[10], 0.0, itx, ity, itz,
+            1.0,
         ])
     }
 
     /// Conjugates an Armature world matrix into GLB 2.0 space: `C * M * C^-1`.
     pub fn to_glb_basis(&self) -> Self {
         const C: Mat4 = Mat4([
-            1.0, 0.0, 0.0, 0.0,
-            0.0, 0.0, -1.0, 0.0,
-            0.0, 1.0, 0.0, 0.0,
-            0.0, 0.0, 0.0, 1.0,
+            1.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0,
         ]);
         const C_INV: Mat4 = Mat4([
-            1.0, 0.0, 0.0, 0.0,
-            0.0, 0.0, 1.0, 0.0,
-            0.0, -1.0, 0.0, 0.0,
-            0.0, 0.0, 0.0, 1.0,
+            1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0,
         ]);
         C.mul(self).mul(&C_INV)
     }
@@ -345,7 +334,8 @@ mod tests {
         let vw_mid = VertexWeights::normalized([(0, 0.5), (1, 0.5), (0, 0.0), (0, 0.0)]);
         let m0 = Mat4::IDENTITY;
 
-        let m1_90 = Mat4::from_quat_translation(quat_from_axis_angle([0.0, 1.0, 0.0], PI * 0.5), [0.0; 3]);
+        let m1_90 =
+            Mat4::from_quat_translation(quat_from_axis_angle([0.0, 1.0, 0.0], PI * 0.5), [0.0; 3]);
         let (p90, n90, t90) = lbs_deform_vertex(
             [0.0, 0.0, 1.0],
             [0.0, 0.0, 1.0],
@@ -359,7 +349,8 @@ mod tests {
         assert!(ortho.abs() < 1e-5);
         assert_eq!(t90[3], -1.0);
 
-        let m1_180 = Mat4::from_quat_translation(quat_from_axis_angle([1.0, 0.0, 0.0], PI), [0.0; 3]);
+        let m1_180 =
+            Mat4::from_quat_translation(quat_from_axis_angle([1.0, 0.0, 0.0], PI), [0.0; 3]);
         let (p180, _, _) = lbs_deform_vertex(
             [0.0, 1.0, 0.0],
             [0.0, 1.0, 0.0],
