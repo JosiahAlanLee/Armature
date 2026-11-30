@@ -324,8 +324,8 @@ mod tests {
         let w_bind = Mat4::from_quat_translation(q, [0.0, 0.0, 79.20]);
         let ibm = w_bind.inverse_rigid();
         let prod_glb = w_bind.to_glb_basis().mul(&ibm.to_glb_basis());
-        for i in 0..16 {
-            assert!((prod_glb.0[i] - Mat4::IDENTITY.0[i]).abs() < 1e-5);
+        for (got, want) in prod_glb.0.iter().zip(Mat4::IDENTITY.0.iter()) {
+            assert!((got - want).abs() < 1e-5);
         }
     }
 

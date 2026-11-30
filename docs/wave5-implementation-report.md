@@ -98,6 +98,8 @@ The harness is committed twice: first exactly as delivered, then with these chan
 2. **The static-hash audit did not exist.** The docstring promises a static SHA-256 check and the script carried the table, but nothing read it. `--run-cli` now rebuilds the four static GLBs and compares size and digest (enforced on Linux x86_64, reported elsewhere, as in Wave 4).
 3. **A missing static clearance passed.** If the motion report had no static minimum, the script substituted 0.1709 and passed its own default. It now substitutes 0 and fails.
 
+The reference math file needed two corrections to pass this repository's CI, although the report describes the build as format-clean with no Clippy warnings: rustfmt rewrote six places (the 4x4 matrix literals and two long test lines), and strict Clippy rejected one indexed loop in a test (`needless_range_loop`). Both are applied; no behaviour changed.
+
 Still open in the harness, left for the implementer because they depend on choices the implementation has to make:
 
 - A missing individual sidecar is still skipped as long as something else is present. Once the file names are final, each should be required.
