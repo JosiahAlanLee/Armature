@@ -43,6 +43,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "armature-rig"
+version = "0.1.0"
+
+[[package]]
 name = "armature-surface"
 version = "0.1.0"
 dependencies = [

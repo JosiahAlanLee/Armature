@@ -1,0 +1,93 @@
+{
+  "schema": "armature.wave5.test_manifest.v1",
+  "base_repository": "JosiahAlanLee/Armature",
+  "base_commit": "0641f1d0a1567c990aee192a7c81a86e5a8dd7ff",
+  "wave4_ci_run_id": 46347285540,
+  "msrv": "1.75.0",
+  "budgets": {
+    "max_joints": 128,
+    "max_clips": 64,
+    "max_influences_per_vertex": 4,
+    "max_frames_per_clip": 4096,
+    "max_peak_rss_mib": 256.0
+  },
+  "static_glb_baseline_linux_x86_64": {
+    "cuirass_game": {
+      "bytes": 159168,
+      "sha256": "741c612773c5882a0f1c50f82330ce4726ac3f37362ffa13cb9d3aa23b8c481d"
+    },
+    "cuirass_master": {
+      "bytes": 725032,
+      "sha256": "9a1f0f60d8cc7c0a2bfaca07f6c40959695f6e3f2c985738e1a7ab22d678dd66"
+    },
+    "helmet_game": {
+      "bytes": 173376,
+      "sha256": "4f6b4ba4082b6b5961c0d1817b197dc5644560a7357dee22b64e1ba73387a9de"
+    },
+    "helmet_master": {
+      "bytes": 830148,
+      "sha256": "1bfe97ab7eb562b5ac3112eb1cb15bfbc63a5d031f2da5daf79afbc3fc34ac68"
+    }
+  },
+  "contracts": {
+    "rig": "armature.rig.v0.1",
+    "bindings": "armature.bindings.v0.1",
+    "animation": "armature.animation.v0.1",
+    "pose": "armature.pose.v0.1",
+    "motion": "armature.motion.v0.1"
+  },
+  "helmet_cuirass_expected": {
+    "joint_count": 6,
+    "joints_parent_first": [
+      {"index": 0, "name": "root", "parent": null, "pivot_u": [0.0, 0.0, 0.0]},
+      {"index": 1, "name": "spine", "parent": "root", "pivot_u": [0.0, 0.0, 52.0]},
+      {"index": 2, "name": "chest", "parent": "spine", "pivot_u": [0.0, 0.0, 62.0]},
+      {"index": 3, "name": "neck", "parent": "chest", "pivot_u": [0.0, 0.0, 76.0]},
+      {"index": 4, "name": "head", "parent": "neck", "pivot_u": [0.0, 0.0, 80.5]},
+      {"index": 5, "name": "neck_lame_lower", "parent": "head", "pivot_u": [0.0, 0.0, 79.2]}
+    ],
+    "helmet_sockets_world_rest_u": {
+      "neck_base": [0.0, 0.0, 74.5],
+      "head_pivot": [0.0, 0.0, 79.45],
+      "visor_cavity": [0.65, 0.0, 85.2],
+      "crown_apex": [0.0, 0.0, 95.62]
+    },
+    "cuirass_sockets": ["spine_waist", "chest_core", "neck_collar"],
+    "part_joint_overrides": {
+      "neck_guard_lower": "neck_lame_lower"
+    },
+    "dorsal_hinge_compensation": {
+      "when": "head_pitch_deg < 0.0",
+      "formula": "neck_lame_lower_pitch_deg = 1.05 * abs(head_pitch_deg)"
+    },
+    "socket_count": 7,
+    "rigid_binding_part_count": 58,
+    "fps": 24,
+    "clips": [
+      {"name": "IDLE", "frames": 48, "looping": true},
+      {"name": "LOOK_LEFT", "frames": 24, "looping": false, "target_yaw_deg": 25.0},
+      {"name": "LOOK_RIGHT", "frames": 24, "looping": false, "target_yaw_deg": -25.0},
+      {"name": "LOOK_RETURN", "frames": 24, "looping": false, "from_yaw_deg": 25.0, "to_yaw_deg": 0.0},
+      {"name": "GUARD", "frames": 36, "looping": false},
+      {
+        "name": "CAST_PREP",
+        "frames": 48,
+        "looping": false,
+        "events": [{"name": "cast_release_ready", "frame": 32, "time_sec": 1.333333}]
+      }
+    ],
+    "gates": {
+      "evaluated_poses": 410,
+      "intersections": 0,
+      "static_min_clearance_gate_u": 0.15,
+      "verified_static_min_clearance_u": 0.170895,
+      "moving_min_clearance_gate_u": 0.25,
+      "verified_moving_min_clearance_u": 0.4372,
+      "max_rigid_edge_drift_u": 1e-5,
+      "max_socket_drift_u": 1e-4,
+      "verified_socket_drift_u": 7.63e-6,
+      "max_ibm_identity_error": 1e-4,
+      "max_weight_sum_error": 1e-4
+    }
+  }
+}
