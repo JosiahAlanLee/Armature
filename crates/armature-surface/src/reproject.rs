@@ -14,8 +14,8 @@ use crate::json::{parse_json_bounded, read_json_text, validate_safe_rel_path, Js
 use armature_core::{cross, dot, sub, Role, Scene, Vec3};
 use armature_render::encode::{png_gray8, png_rgb8, publish_staged_dir, publish_staged_oracle_dir};
 use armature_render::{
-    estimate_working_set_bytes, render_view, Camera, CullMode, RenderLimits, RenderOptions,
-    RenderPass,
+    estimate_working_set_bytes, render_view, render_view_with_part_ids, Camera, CullMode,
+    RenderLimits, RenderOptions, RenderPass,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -49,6 +49,8 @@ pub struct CandidateView {
     pub image: RgbImage,
     /// Geometry-derived reference pass rendered at exact `camera` for visibility & depth verification.
     pub geom_pass: RenderPass,
+    /// Exact scene part ID of each depth winner (0 background, original part index + 1).
+    pub part_ids: Vec<u32>,
     /// Pearson correlation `max_{|L|=1} |r(lum, max(0, N_cam · L))|` (`11.3`).
     pub max_ndotl_corr: f32,
     pub mean_fg_luminance: f32,
@@ -405,14 +407,21 @@ pub fn load_candidates_manifest(
                 .pixels_per_view
                 .checked_mul(3)
                 .ok_or("candidate image byte overflow")?;
-            let view_bytes = estimate
+            let part_id_bytes = estimate
+                .pixels_per_view
+                .checked_mul(4)
+                .ok_or("candidate part ID byte overflow")?;
+            let pass_bytes = estimate
                 .retained_pass_bytes
+                .checked_add(part_id_bytes)
+                .ok_or("candidate pass byte overflow")?;
+            let view_bytes = pass_bytes
                 .checked_add(image_bytes)
                 .ok_or("candidate view byte overflow")?;
             charge_working_bytes(&mut retained_bytes, view_bytes, limits)?;
             // The render pass is allocated after decoding. Its reservation can cover the input file.
             let input_budget =
-                limits.max_working_bytes - (retained_bytes - estimate.retained_pass_bytes);
+                limits.max_working_bytes - (retained_bytes - pass_bytes);
             let img = load_bounded_rgb_image(
                 &base_dir.join(img_rel),
                 fmt,
@@ -421,8 +430,12 @@ pub fn load_candidates_manifest(
                 limits.max_candidate_bytes.min(input_budget),
                 limits.max_atlas_size,
             )?;
-            let geom_pass =
-                render_view(receiver_scene, &cam, SOURCE_RENDER_OPTIONS, render_limits)?;
+            let (geom_pass, part_ids) = render_view_with_part_ids(
+                receiver_scene,
+                &cam,
+                SOURCE_RENDER_OPTIONS,
+                render_limits,
+            )?;
             let (max_corr, mean_lum) = compute_ndotl_shading_correlation(&img, &geom_pass);
             views_out.push(CandidateView {
                 name,
@@ -430,6 +443,7 @@ pub fn load_candidates_manifest(
                 weight,
                 image: img,
                 geom_pass,
+                part_ids,
                 max_ndotl_corr: max_corr,
                 mean_fg_luminance: mean_lum,
             });
@@ -533,6 +547,7 @@ fn sample_view_guarded(
     py_f: f32,
     proj_depth: f32,
     expected_mat_id: u32,
+    expected_part_id: u32,
     depth_tol: f32,
 ) -> SampleOutcome {
     let w = view.geom_pass.width as isize;
@@ -551,7 +566,9 @@ fn sample_view_guarded(
         // Occluded behind a nearer surface (`proj_depth > d_center + depth_tol`) -> truly unobserved!
         return SampleOutcome::UnobservedOccluded;
     }
-    if view.geom_pass.material_id[center_idx] != expected_mat_id {
+    if view.geom_pass.material_id[center_idx] != expected_mat_id
+        || view.part_ids[center_idx] != expected_part_id
+    {
         return SampleOutcome::RejectedAtVisibleDepth;
     }
 
@@ -561,6 +578,7 @@ fn sample_view_guarded(
             let nidx = ((cy + dy) as usize) * (w as usize) + ((cx + dx) as usize);
             if view.geom_pass.silhouette[nidx] == 0
                 || view.geom_pass.material_id[nidx] != expected_mat_id
+                || view.part_ids[nidx] != expected_part_id
                 || (view.geom_pass.depth[nidx] - d_center).abs() > 0.65
             {
                 near_step = true;
@@ -596,6 +614,7 @@ fn sample_view_guarded(
         let tidx = sy * (w as usize) + sx;
         if view.geom_pass.silhouette[tidx] > 0
             && view.geom_pass.material_id[tidx] == expected_mat_id
+            && view.part_ids[tidx] == expected_part_id
             && (view.geom_pass.depth[tidx] - d_center).abs() <= 0.65
         {
             let c = view.image.sample_linear(sx as u32, sy as u32);
@@ -671,11 +690,18 @@ pub fn reproject_to_surface(
     let mut working_bytes = 0usize;
     for candidate in candidates {
         let pass = &candidate.geom_pass;
+        let pixels = (pass.width as usize)
+            .checked_mul(pass.height as usize)
+            .ok_or("candidate pixel count overflow")?;
+        if candidate.part_ids.len() != pixels {
+            return Err("candidate part ID buffer dimensions do not match render pass".into());
+        }
         for (count, element_bytes) in [
             (candidate.image.pixels.capacity(), 3),
             (pass.depth.capacity(), 4),
             (pass.normals.capacity(), 12),
             (pass.material_id.capacity(), 4),
+            (candidate.part_ids.capacity(), 4),
             (pass.silhouette.capacity(), 1),
             (pass.flat_color.as_ref().map_or(0, Vec::capacity), 4),
         ] {
@@ -715,15 +741,20 @@ pub fn reproject_to_surface(
         None => vec![[255u8, 128, 0]; px_count],
     };
 
-    let surf_parts: Vec<&armature_core::Part> = scene
+    let surf_parts: Vec<_> = scene
         .parts
         .iter()
-        .filter(|p| p.role == Role::Surface)
+        .enumerate()
+        .filter(|(_, p)| p.role == Role::Surface)
         .collect();
 
     let mut part_reports = Vec::with_capacity(surf_parts.len());
 
-    for (ps, part) in surf.parts.iter().zip(surf_parts.iter()) {
+    for (ps, (part_index, part)) in surf.parts.iter().zip(surf_parts) {
+        let expected_part_id = u32::try_from(part_index)
+            .ok()
+            .and_then(|i| i.checked_add(1))
+            .ok_or("receiver part ID overflow")?;
         let mat_idx = part.material;
         let mat = &scene.materials[mat_idx];
         let expected_mat_id = (mat_idx + 1) as u32;
@@ -832,6 +863,7 @@ pub fn reproject_to_surface(
                             sy_px,
                             d_lin,
                             expected_mat_id,
+                            expected_part_id,
                             depth_tol,
                         ) {
                             SampleOutcome::Accepted(col_lin, edge_w) => {
@@ -1798,6 +1830,90 @@ mod tests {
         assert!(run().unwrap_err().contains("refusing to replace"));
         assert_eq!(fs::read(&manifest).unwrap(), generated);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn same_material_near_hidden_plate_cannot_receive_visible_plate_texture() {
+        use armature_core::{Material, Mesh, Part};
+        let plate = |name: &str, z: f32| Part {
+            name: name.into(),
+            material: 0,
+            role: Role::Surface,
+            attachment: None,
+            mesh: Mesh {
+                positions: vec![[0.0, 0.0, z], [4.0, 0.0, z], [4.0, 4.0, z], [0.0, 4.0, z]],
+                triangles: vec![[0, 1, 2], [0, 2, 3]],
+            },
+        };
+        let scene = Scene {
+            materials: vec![Material {
+                name: "bronze".into(),
+                base_color: [0.3, 0.2, 0.1, 1.0],
+                metallic: 0.8,
+                roughness: 0.4,
+            }],
+            // Same-facing plates, just 0.02 u apart, well inside the depth tolerance.
+            parts: vec![plate("hidden", 0.0), plate("visible", 0.02)],
+        };
+        let limits = SurfaceLimits::default();
+        let (surf, _) = unwrap_scene(
+            "near_plates",
+            &scene,
+            &UnwrapConfig {
+                atlas_size: 256,
+                ..UnwrapConfig::default()
+            },
+            limits,
+        )
+        .unwrap();
+        let cam = armature_render::six_view_cameras(
+            &scene,
+            &armature_render::FramingConfig::square(256),
+            RenderLimits::default(),
+        )
+        .unwrap()
+        .into_iter()
+        .find(|(view, _)| *view == armature_render::CardinalView::Top)
+        .unwrap()
+        .1;
+        let (geom_pass, part_ids) =
+            render_view_with_part_ids(&scene, &cam, SOURCE_RENDER_OPTIONS, RenderLimits::default())
+                .unwrap();
+        let legacy =
+            render_view(&scene, &cam, SOURCE_RENDER_OPTIONS, RenderLimits::default()).unwrap();
+        assert_eq!(geom_pass, legacy, "opt-in IDs must not change legacy pass");
+        assert!(part_ids.iter().filter(|&&id| id == 2).count() > 100);
+        assert!(!part_ids.contains(&1));
+        let root =
+            std::env::temp_dir().join(format!("armature_near_plates_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        write_synthetic_oracle_candidates(&root, "near_plates", &scene, 256).unwrap();
+        let (mut candidates, _) =
+            load_candidates_manifest(&root.join("candidates.json"), "near_plates", &scene, limits)
+                .unwrap();
+        for candidate in &mut candidates {
+            candidate.image.pixels.fill([250, 10, 240]);
+        }
+        let out = reproject_to_surface(
+            &scene,
+            &surf,
+            &candidates,
+            None,
+            None,
+            &ReprojectConfig::default(),
+            limits,
+        )
+        .unwrap();
+        let hidden = &out.part_reports[0];
+        let visible = &out.part_reports[1];
+        assert!(hidden.covered_texels > 100);
+        assert_eq!(hidden.observed_texels, 0);
+        assert!(visible.observed_texels > 100);
+        assert_eq!(
+            hidden.rejected_only_texels + hidden.neutral_fallback_texels,
+            hidden.covered_texels
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

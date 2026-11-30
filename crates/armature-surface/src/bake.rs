@@ -380,10 +380,8 @@ impl SurfaceBvh {
                         }
 
                         // Semantic part, material, and thin-wall orientation filter (`W4-S3`):
-                        let part_ok = match expected_part_id {
-                            Some(pid) => tri.part_id == pid,
-                            None => tri.material == expected_material,
-                        };
+                        let part_ok = expected_part_id.map_or(true, |pid| tri.part_id == pid)
+                            && tri.material == expected_material;
                         let nrm_ok = dot(tri.geom_normal, low_geom_normal) >= min_normal_cos;
                         if !part_ok || !nrm_ok {
                             saw_incompatible = true;
@@ -685,6 +683,12 @@ pub fn bake_master_to_game(
     for (pi, (ps, low_part)) in surf.parts.iter().zip(surf_parts.iter()).enumerate() {
         let _ = pi;
         let mat = &game_scene.materials[low_part.material];
+        // Match semantic material identity, not table position (tables may be reordered).
+        let expected_material = master_scene
+            .materials
+            .iter()
+            .position(|m| m.name == mat.name)
+            .unwrap_or(usize::MAX);
         let rough_u8 = (mat.roughness.clamp(0.0, 1.0) * 255.0).round() as u8;
         let metal_u8 = (mat.metallic.clamp(0.0, 1.0) * 255.0).round() as u8;
         let expected_pid = if cfg.enforce_part_correspondence {
@@ -789,7 +793,7 @@ pub fn bake_master_to_game(
                         cfg.max_ray_distance,
                         low_gn,
                         expected_pid,
-                        low_part.material,
+                        expected_material,
                         cfg.min_normal_cos,
                     );
 
@@ -1263,6 +1267,33 @@ mod tests {
         )
         .unwrap();
         assert_eq!(mismatch_bake.total_valid_hits, 0);
+
+        // Matching part with a different material must also be rejected, even at
+        // the same material-table index; reordering alone must not change a match.
+        let mut wrong_material = low.clone();
+        wrong_material.materials[0].name = "ceramic".into();
+        let wrong_bake = bake_master_to_game(
+            &low,
+            &wrong_material,
+            &surf,
+            &BakeConfig::default(),
+            SurfaceLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(wrong_bake.total_valid_hits, 0);
+        assert!(wrong_bake.total_rejected_incompatible > 0);
+        let mut reordered = low.clone();
+        reordered.materials.insert(0, wrong_material.materials[0].clone());
+        reordered.parts[0].material = 1;
+        let reordered_bake = bake_master_to_game(
+            &low,
+            &reordered,
+            &surf,
+            &BakeConfig::default(),
+            SurfaceLimits::default(),
+        )
+        .unwrap();
+        assert!(reordered_bake.total_valid_hits > 0);
 
         // 5. Production `helmet` master-to-game bake achieves >= 95% valid hit rate!
         let h_game = armature_geometry::helmet(false).unwrap();

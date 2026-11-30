@@ -932,9 +932,32 @@ pub fn render_view(
     options: RenderOptions,
     limits: RenderLimits,
 ) -> Result<RenderPass, String> {
+    render_view_internal(scene, camera, options, limits, false).map(|(pass, _)| pass)
+}
+
+/// Rasterize the usual pass plus exact scene part IDs from the same depth winner.
+/// ID zero is background; a foreground ID is the original Scene::parts index + 1.
+/// This opt-in buffer does not change legacy conditioning encodings or IDs.
+pub fn render_view_with_part_ids(
+    scene: &Scene,
+    camera: &Camera,
+    options: RenderOptions,
+    limits: RenderLimits,
+) -> Result<(RenderPass, Vec<u32>), String> {
+    let (pass, ids) = render_view_internal(scene, camera, options, limits, true)?;
+    Ok((pass, ids.ok_or("missing requested part ID buffer")?))
+}
+
+fn render_view_internal(
+    scene: &Scene,
+    camera: &Camera,
+    options: RenderOptions,
+    limits: RenderLimits,
+    capture_part_ids: bool,
+) -> Result<(RenderPass, Option<Vec<u32>>), String> {
     scene.validate(limits.scene)?;
     let n_pixels = camera.validate(limits)?;
-    estimate_working_set_bytes(
+    let estimate = estimate_working_set_bytes(
         (camera.width, camera.height),
         (1, 0),
         None,
@@ -942,6 +965,16 @@ pub fn render_view(
         0,
         limits,
     )?;
+    if capture_part_ids {
+        let total = n_pixels
+            .checked_mul(4)
+            .and_then(|bytes| bytes.checked_add(estimate.total_working_bytes))
+            .ok_or("part ID working budget overflow")?;
+        if total > limits.max_working_bytes {
+            return Err("render pass with part IDs exceeds max_working_bytes".into());
+        }
+    }
+    let mut part_ids = capture_part_ids.then(|| vec![0u32; n_pixels]);
 
     let mut depth_buf = vec![f32::INFINITY; n_pixels];
     let mut normals_buf = vec![[0.0f32; 3]; n_pixels];
@@ -978,7 +1011,7 @@ pub fn render_view(
 
     let mut visible_triangles = 0usize;
 
-    for part in &scene.parts {
+    for (part_index, part) in scene.parts.iter().enumerate() {
         if part.role == Role::ShaderProxy && !options.include_shader_proxies {
             continue;
         }
@@ -986,6 +1019,10 @@ pub fn render_view(
             .ok()
             .and_then(|m| m.checked_add(1))
             .ok_or("material ID overflow")?;
+        let part_id = u32::try_from(part_index)
+            .ok()
+            .and_then(|i| i.checked_add(1))
+            .ok_or("part ID overflow")?;
         let base_color = scene.materials[part.material].base_color;
         let positions = &part.mesh.positions;
 
@@ -1121,6 +1158,9 @@ pub fn render_view(
                             depth_buf[pix] = d;
                             normals_buf[pix] = unit_n;
                             mat_id_buf[pix] = mat_id;
+                            if let Some(ids) = part_ids.as_mut() {
+                                ids[pix] = part_id;
+                            }
                             silhouette_buf[pix] = 255;
                             if let Some(cb) = color_buf.as_mut() {
                                 cb[pix] = flat_rgba;
@@ -1134,18 +1174,21 @@ pub fn render_view(
 
     let covered_pixels = silhouette_buf.iter().filter(|&&s| s != 0).count();
 
-    Ok(RenderPass {
-        camera: *camera,
-        width: camera.width,
-        height: camera.height,
-        depth: depth_buf,
-        normals: normals_buf,
-        material_id: mat_id_buf,
-        silhouette: silhouette_buf,
-        flat_color: color_buf,
-        visible_triangles,
-        covered_pixels,
-    })
+    Ok((
+        RenderPass {
+            camera: *camera,
+            width: camera.width,
+            height: camera.height,
+            depth: depth_buf,
+            normals: normals_buf,
+            material_id: mat_id_buf,
+            silhouette: silhouette_buf,
+            flat_color: color_buf,
+            visible_triangles,
+            covered_pixels,
+        },
+        part_ids,
+    ))
 }
 
 /// Render all six cardinal conditioning views in memory, enforcing the aggregate six-view
