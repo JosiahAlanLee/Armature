@@ -398,22 +398,26 @@ fn build_polypore_conk(
     };
 
     let embed = (reach * 0.24).max(0.18);
+    // Named arrays (not `&[..]` temporaries inside the if/else): Rust 1.75 (MSRV) does not
+    // extend temporary lifetimes through if/else branches (E0716).
+    let master_stations = [
+        (-thickness * 0.62, 0.36, 0.28),
+        (-thickness * 0.32, 0.72, 0.68),
+        (-thickness * 0.06, 0.94, 0.92),
+        (thickness * 0.18, 1.02, 1.02),
+        (thickness * 0.34, 0.88, 0.88),
+        (thickness * 0.44, 0.58, 0.58),
+    ];
+    let game_stations = [
+        (-thickness * 0.60, 0.38, 0.30),
+        (-thickness * 0.08, 0.92, 0.90),
+        (thickness * 0.20, 1.00, 1.00),
+        (thickness * 0.42, 0.64, 0.64),
+    ];
     let stations: &[(f32, f32, f32)] = if master {
-        &[
-            (-thickness * 0.62, 0.36, 0.28),
-            (-thickness * 0.32, 0.72, 0.68),
-            (-thickness * 0.06, 0.94, 0.92),
-            (thickness * 0.18, 1.02, 1.02),
-            (thickness * 0.34, 0.88, 0.88),
-            (thickness * 0.44, 0.58, 0.58),
-        ]
+        &master_stations
     } else {
-        &[
-            (-thickness * 0.60, 0.38, 0.30),
-            (-thickness * 0.08, 0.92, 0.90),
-            (thickness * 0.20, 1.00, 1.00),
-            (thickness * 0.42, 0.64, 0.64),
-        ]
+        &game_stations
     };
 
     let mut sections = Vec::with_capacity(stations.len());
@@ -452,21 +456,25 @@ fn build_lichen_nodule(
     let h = (radius * height_scale).max(0.08);
     let ring_n = segments.max(6);
 
+    // Named arrays (not `&[..]` temporaries inside the if/else): Rust 1.75 (MSRV) does not
+    // extend temporary lifetimes through if/else branches (E0716).
+    let master_stations = [
+        (-h * 0.35, 0.72, 0.68),
+        (h * 0.05, 1.02, 0.94),
+        (h * 0.45, 0.96, 0.88),
+        (h * 0.80, 0.68, 0.62),
+        (h * 1.04, 0.28, 0.26),
+    ];
+    let game_stations = [
+        (-h * 0.32, 0.75, 0.70),
+        (h * 0.20, 1.00, 0.92),
+        (h * 0.72, 0.74, 0.68),
+        (h * 1.02, 0.30, 0.28),
+    ];
     let stations: &[(f32, f32, f32)] = if master {
-        &[
-            (-h * 0.35, 0.72, 0.68),
-            (h * 0.05, 1.02, 0.94),
-            (h * 0.45, 0.96, 0.88),
-            (h * 0.80, 0.68, 0.62),
-            (h * 1.04, 0.28, 0.26),
-        ]
+        &master_stations
     } else {
-        &[
-            (-h * 0.32, 0.75, 0.70),
-            (h * 0.20, 1.00, 0.92),
-            (h * 0.72, 0.74, 0.68),
-            (h * 1.02, 0.30, 0.28),
-        ]
+        &game_stations
     };
 
     let mut sections = Vec::with_capacity(stations.len());
