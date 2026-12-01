@@ -13,6 +13,7 @@
 
 pub mod cuirass;
 pub mod fixtures;
+pub mod growth;
 pub mod helmet;
 pub mod lathe;
 pub mod loft;
@@ -25,6 +26,9 @@ pub mod vec;
 
 pub use cuirass::{closed_grid, cuirass, cuirass_sockets};
 pub use fixtures::{fixture_names_csv, lookup_fixture, FixtureDescriptor, FIXTURES};
+pub use growth::{
+    fascicle_bundle, surface_scatter, FascicleSpec, ScatterMotif, SurfaceScatterSpec,
+};
 pub use helmet::{helmet, helmet_sockets, helmet_with_cuirass};
 pub use lathe::{lathe_shell, lathe_solid};
 pub use sweep::{profile_circle, profile_ellipse};

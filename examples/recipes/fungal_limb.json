@@ -1,0 +1,268 @@
+{
+ "schema": "armature.recipe.v0.1",
+ "name": "fungal_limb",
+ "summary": "Articulated timber-and-iron shuttering joint driven by spanning fungal fascicle musculature (flexor + extensor bellies with 2-bone LBS weights) and colonized by deterministic polypore shelves and lichen crusts.",
+ "detail": {
+  "game": {
+   "ring": 10,
+   "fascicle_steps": 16,
+   "fascicle_seg": 10,
+   "scatter_seg": 8
+  },
+  "master": {
+   "ring": 24,
+   "fascicle_steps": 28,
+   "fascicle_seg": 14,
+   "scatter_seg": 14
+  }
+ },
+ "materials": [
+  {
+   "name": "timber_lath",
+   "base_color": [0.20, 0.15, 0.10, 1.0],
+   "metallic": 0.0,
+   "roughness": 0.91
+  },
+  {
+   "name": "cast_iron",
+   "base_color": [0.08, 0.075, 0.07, 1.0],
+   "metallic": 0.82,
+   "roughness": 0.68
+  },
+  {
+   "name": "fungal_tar_cord",
+   "base_color": [0.032, 0.030, 0.026, 1.0],
+   "metallic": 0.0,
+   "roughness": 0.94
+  },
+  {
+   "name": "bracket_stone_fungus",
+   "base_color": [0.43, 0.39, 0.30, 1.0],
+   "metallic": 0.0,
+   "roughness": 0.90
+  },
+  {
+   "name": "lichen_plaster_crust",
+   "base_color": [0.32, 0.31, 0.24, 1.0],
+   "metallic": 0.0,
+   "roughness": 0.95
+  }
+ ],
+ "parts": [
+  {
+   "name": "upper_strut",
+   "material": "timber_lath",
+   "attachment": "upper_arm",
+   "shapes": [
+    {
+     "loft": {
+      "sections": [
+       {
+        "origin": [0.0, -1.2, 16.5],
+        "normal": [0.0, 0.0, 1.0],
+        "up": [1.0, 0.0, 0.0],
+        "profile": { "beveled_rect": [1.5, 2.2, 0.25] }
+       },
+       {
+        "origin": [0.0, -1.2, 31.0],
+        "normal": [0.0, 0.0, 1.0],
+        "up": [1.0, 0.0, 0.0],
+        "profile": { "beveled_rect": [1.8, 2.5, 0.30] }
+       }
+      ]
+     },
+     "copies": {
+      "translate": [[0.0, 0.0, 0.0], [0.0, 2.4, 0.0]]
+     }
+    }
+   ]
+  },
+  {
+   "name": "elbow_pin",
+   "material": "cast_iron",
+   "attachment": "upper_arm",
+   "shapes": [
+    {
+     "lathe": {
+      "origin": [0.0, -2.2, 15.0],
+      "axis": [0.0, 1.0, 0.0],
+      "up": [0.0, 0.0, 1.0],
+      "stations": [[0.0, 0.95], [0.3, 1.15], [4.1, 1.15], [4.4, 0.95]],
+      "segments": "ring"
+     }
+    }
+   ]
+  },
+  {
+   "name": "forearm_strut",
+   "material": "timber_lath",
+   "attachment": "forearm",
+   "shapes": [
+    {
+     "loft": {
+      "sections": [
+       {
+        "origin": [0.0, 0.0, 1.0],
+        "normal": [0.0, 0.0, 1.0],
+        "up": [1.0, 0.0, 0.0],
+        "profile": { "beveled_rect": [1.5, 1.9, 0.24] }
+       },
+       {
+        "origin": [0.0, 0.0, 13.5],
+        "normal": [0.0, 0.0, 1.0],
+        "up": [1.0, 0.0, 0.0],
+        "profile": { "beveled_rect": [1.7, 2.1, 0.28] }
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "flexor_fascicle",
+   "material": "fungal_tar_cord",
+   "attachment": "upper_arm",
+   "span_to": "forearm",
+   "span_anchors": [[2.2, 0.0, 28.5], [2.0, 0.0, 5.5]],
+   "shapes": [
+    {
+     "fascicle_bundle": {
+      "origin": [2.2, 0.0, 28.5],
+      "via": [[3.3, 0.0, 17.5]],
+      "insertion": [2.0, 0.0, 5.5],
+      "radius": 1.15,
+      "belly_bulge": 0.38,
+      "sag": 0.0,
+      "strands": 4,
+      "twist_turns": 1.75,
+      "steps": "fascicle_steps",
+      "segments": "fascicle_seg",
+      "up": [1.0, 0.0, 0.0]
+     }
+    }
+   ]
+  },
+  {
+   "name": "extensor_fascicle",
+   "material": "fungal_tar_cord",
+   "attachment": "upper_arm",
+   "span_to": "forearm",
+   "span_anchors": [[-2.1, 0.0, 28.0], [-1.9, 0.0, 6.5]],
+   "shapes": [
+    {
+     "fascicle_bundle": {
+      "origin": [-2.1, 0.0, 28.0],
+      "via": [[-3.1, 0.0, 16.5]],
+      "insertion": [-1.9, 0.0, 6.5],
+      "radius": 0.95,
+      "belly_bulge": 0.28,
+      "sag": 0.0,
+      "strands": 3,
+      "twist_turns": -1.5,
+      "steps": "fascicle_steps",
+      "segments": "fascicle_seg",
+      "up": [1.0, 0.0, 0.0]
+     }
+    }
+   ]
+  },
+  {
+   "name": "upper_polypores",
+   "material": "bracket_stone_fungus",
+   "attachment": "upper_arm",
+   "shapes": [
+    {
+     "surface_scatter": {
+      "on_parts": ["upper_strut"],
+      "seed": 152,
+      "count": 5,
+      "min_spacing": 2.4,
+      "min_normal_up": -0.25,
+      "bounds": [[-0.95, 1.75, 17.0], [0.95, 2.35, 30.5]],
+      "growth_up": [0.0, 0.0, 1.0],
+      "segments": "scatter_seg",
+      "motif": {
+       "polypore_shelf": {
+        "width": [1.8, 2.8],
+        "reach": [1.5, 2.4],
+        "thickness": 0.95
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "forearm_lichen_cuff",
+   "material": "lichen_plaster_crust",
+   "attachment": "forearm",
+   "shapes": [
+    {
+     "surface_scatter": {
+      "on_parts": ["forearm_strut"],
+      "seed": 311,
+      "count": 10,
+      "min_spacing": 0.95,
+      "min_normal_up": -0.5,
+      "bounds": [[-0.45, -1.05, 2.5], [0.45, 1.05, 8.5]],
+      "growth_up": [0.0, 0.0, 1.0],
+      "segments": "scatter_seg",
+      "motif": {
+       "lichen_nodule": {
+        "radius": [0.42, 0.68],
+        "height_scale": 0.85
+       }
+      }
+     }
+    }
+   ]
+  }
+ ],
+ "sockets": [
+  {
+   "name": "wrist_tip",
+   "attachment": "forearm",
+   "position": [0.0, 0.0, 1.0],
+   "description": "Distal end of the shuttering forearm strut."
+  }
+ ],
+ "rig": {
+  "joints": [
+   { "name": "root", "pivot": [0.0, 0.0, 0.0] },
+   { "name": "upper_arm", "parent": "root", "pivot": [0.0, 0.0, 31.0] },
+   {
+    "name": "forearm",
+    "parent": "upper_arm",
+    "pivot": [0.0, 0.0, 15.0],
+    "limits_deg": { "pitch": [-75.0, 15.0] }
+   }
+  ],
+  "allowed_overlaps": [
+   ["elbow_pin", "upper_strut"],
+   ["flexor_fascicle", "upper_strut"],
+   ["flexor_fascicle", "forearm_strut"],
+   ["extensor_fascicle", "upper_strut"],
+   ["extensor_fascicle", "forearm_strut"],
+   ["upper_polypores", "upper_strut"],
+   ["forearm_lichen_cuff", "forearm_strut"]
+  ],
+  "clips": [
+   {
+    "name": "FLEX",
+    "fps": 24,
+    "frames": 24,
+    "looping": true,
+    "tracks": [
+     {
+      "joint": "forearm",
+      "axis": [0.0, 1.0, 0.0],
+      "keys": [[0, 0.0], [12, -55.0], [24, 0.0]]
+     }
+    ],
+    "events": [
+     { "frame": 12, "name": "peak_flexion", "note": "Flexor fascicle reaches peak flexion." }
+    ]
+   }
+  ]
+ }
+}
