@@ -6,6 +6,9 @@
 //!   `bufferViews`, `CLAMP_TO_EDGE` atlas sampler, unit PBR factors (`[1,1,1,1]`), and stable
 //!   `Role::ShaderProxy` fire-frame coordinates & `TEXCOORD_0` UVs.
 
+pub mod glb2iqm;
+pub mod iqm;
+
 use armature_core::{Limits, Material, Role, Scene};
 use armature_surface::{to_glb_vec3, SurfaceLimits, SurfaceMeshSet};
 
@@ -704,12 +707,10 @@ pub struct AnimatedGlbInput<'a> {
     pub include_shader_proxies: bool,
 }
 
-fn compute_untextured_smooth_normals(mesh: &armature_core::Mesh) -> Vec<[f32; 3]> {
-    let mut accum = vec![[0.0f32; 3]; mesh.positions.len()];
-    for &t in &mesh.triangles {
-        let p0 = mesh.positions[t[0] as usize];
-        let p1 = mesh.positions[t[1] as usize];
-        let p2 = mesh.positions[t[2] as usize];
+fn compute_smooth_normals(positions: &[[f32; 3]], triangles: &[[u32; 3]]) -> Vec<[f32; 3]> {
+    let mut accum = vec![[0.0f32; 3]; positions.len()];
+    for &t in triangles {
+        let [p0, p1, p2] = t.map(|i| positions[i as usize]);
         let fnrm = armature_core::cross(armature_core::sub(p1, p0), armature_core::sub(p2, p0));
         for &vi in &t {
             for k in 0..3 {
@@ -1034,7 +1035,7 @@ pub fn glb_animated(
                 }
                 let orig_ids: Vec<u32> = (0..(nv as u32)).collect();
                 let vws = input.bindings.expand_weights_for_part(pi, &orig_ids)?;
-                let smooth_nrms = compute_untextured_smooth_normals(&p.mesh);
+                let smooth_nrms = compute_smooth_normals(&p.mesh.positions, &p.mesh.triangles);
 
                 pad4(&mut bin);
                 let pos_bv = views.len();

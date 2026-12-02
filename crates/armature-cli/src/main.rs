@@ -48,7 +48,8 @@ Usage (<fixture> is a built-in fixture name or a path to a recipe .json; see doc
   armature reproject <fixture> <out_dir> --uv <uv_dir> [--bake <bake_dir>] [--candidates <candidates.json> | --procedural | --emit-oracle <dir>] [--max-memory-mib <mib>]
   armature rig <fixture> <out_dir> [--max-memory-mib <mib>]
   armature validate-rig <fixture> --rig <rig_dir> [--master] [--max-memory-mib <mib>]
-  armature animate <fixture> <output.glb> [--rig <rig_dir>] [--surface <surface_dir>] [--master] [--surfaces-only] [--metres | --unit-scale <map_units_per_unit>] [--max-memory-mib <mib>]
+  armature glb2iqm <input.glb> <output.iqm> [--fps <fps>] [--map-units-per-unit <n>]
+  armature animate <fixture> <output.glb|output.iqm> [--format glb|iqm] [--atlas-skin <filename>] [--rig <rig_dir>] [--surface <surface_dir>] [--master] [--surfaces-only] [--metres | --unit-scale <map_units_per_unit>] [--max-memory-mib <mib>]
   armature pose <fixture> <out_dir> --rig <rig_dir> --clip <CLIP> (--frame <n> | --time <sec>) [--surface <surface_dir>] [--size <px>] [--include-shader-proxies] [--max-memory-mib <mib>]
   armature check-motion <fixture> <out_dir> --rig <rig_dir> [--size <px>] [--max-memory-mib <mib>]
 
@@ -1227,7 +1228,7 @@ fn load_surface_bundle_for_cli(
 
 fn parse_and_run_animate(tail: &[String]) -> Result<(), String> {
     let usage =
-        "usage: armature animate <fixture> <output.glb> [--rig <rig_dir>] [--surface <surface_dir>] [--master] [--surfaces-only]";
+        "usage: armature animate <fixture> <output.glb|output.iqm> [--format glb|iqm] [--rig <rig_dir>] [--surface <surface_dir>] [--master] [--surfaces-only]";
     let (fixture, out_path, opts) = extract_target_path_and_opts(tail, usage)?;
     let mut rig_dir: Option<PathBuf> = None;
     let mut surface_dir: Option<PathBuf> = None;
@@ -1236,10 +1237,28 @@ fn parse_and_run_animate(tail: &[String]) -> Result<(), String> {
     let mut rig_limits = RigLimits::default();
     let mut surf_limits = SurfaceLimits::default();
     let mut unit_scale = 1.0f32;
+    let mut format = None;
+    let mut atlas_skin = None;
 
     let mut i = 0usize;
     while i < opts.len() {
         match opts[i].as_str() {
+            "--format" => {
+                format = Some(
+                    opts.get(i + 1)
+                        .ok_or("missing value after --format")?
+                        .as_str(),
+                );
+                i += 2;
+            }
+            "--atlas-skin" => {
+                atlas_skin = Some(
+                    opts.get(i + 1)
+                        .ok_or("missing value after --atlas-skin")?
+                        .as_str(),
+                );
+                i += 2;
+            }
             "--rig" => {
                 let v = opts.get(i + 1).ok_or("missing value after --rig")?;
                 rig_dir = Some(PathBuf::from(v));
@@ -1275,6 +1294,26 @@ fn parse_and_run_animate(tail: &[String]) -> Result<(), String> {
                 return Err(format!("unknown animate option '{other}'; use --help"));
             }
         }
+    }
+
+    let format = format.unwrap_or_else(|| {
+        if out_path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("iqm"))
+        {
+            "iqm"
+        } else {
+            "glb"
+        }
+    });
+    if !matches!(format, "iqm" | "glb") {
+        return Err(format!("unknown animate format '{format}'"));
+    }
+    if format == "iqm" && unit_scale != 1.0 {
+        return Err("native IQM is in map units; omit GLB unit scaling options".into());
+    }
+    if atlas_skin.is_some() && (format != "iqm" || surface_dir.is_none()) {
+        return Err("--atlas-skin requires IQM output and --surface".into());
     }
 
     let (spec, vrig, loaded_bindings, anims) = if let Some(ref rdir) = rig_dir {
@@ -1342,6 +1381,23 @@ fn parse_and_run_animate(tail: &[String]) -> Result<(), String> {
         )?),
         None => None,
     };
+    if format == "iqm" {
+        let result = armature_export::iqm::iqm_animated(
+            &export_scene,
+            &armature_export::iqm::IqmAnimatedInput {
+                rig: &vrig,
+                bindings: &export_bindings,
+                animations: &anims,
+                surface: loaded_surf.as_ref().map(|ls| &ls.surface),
+                include_shader_proxies: !surfaces_only,
+            },
+            Limits::default(),
+            surf_limits,
+            rig_limits,
+            atlas_skin.unwrap_or("base_color.png"),
+        )?;
+        return write_iqm_result(&out_path, result);
+    }
     let tex_input = loaded_surf.as_ref().map(|ls| TexturedGlbInput {
         surface: &ls.surface,
         base_color_png: &ls.base_color_png,
@@ -1388,6 +1444,58 @@ fn parse_and_run_animate(tail: &[String]) -> Result<(), String> {
         out_path.display()
     );
     Ok(())
+}
+
+fn write_iqm_result(path: &Path, result: armature_export::iqm::IqmExport) -> Result<(), String> {
+    for warning in &result.warnings {
+        eprintln!("warning: {warning}");
+    }
+    ensure_parent_dir(path)?;
+    fs::write(path, &result.bytes).map_err(|e| e.to_string())?;
+    println!(
+        "IQM v2 round-trip passed: {} joints, {} meshes, {} vertices, {} triangles -> {}",
+        result.joints,
+        result.meshes,
+        result.vertices,
+        result.triangles,
+        path.display()
+    );
+    println!("clip,fps,frames,sampled_frames,max_posed_vertex_error_map_units");
+    for r in result.clips {
+        println!(
+            "\"{}\",{},{},{},{:.8}",
+            r.name.replace('"', "\"\""),
+            r.fps,
+            r.frames,
+            r.compared_frames,
+            r.max_error_units
+        );
+    }
+    Ok(())
+}
+
+fn parse_and_run_glb2iqm(tail: &[String]) -> Result<(), String> {
+    use armature_export::glb2iqm::{convert_glb_to_iqm, GlbIqmOptions};
+    let usage =
+        "usage: armature glb2iqm <input.glb> <output.iqm> [--fps <fps>] [--map-units-per-unit <n>]";
+    let (source, out, opts) = extract_target_path_and_opts(tail, usage)?;
+    let mut options = GlbIqmOptions::default();
+    for opt in opts.chunks(2) {
+        let flag = &opt[0];
+        let value = opt
+            .get(1)
+            .ok_or_else(|| format!("missing value after {flag}"))?;
+        match flag.as_str() {
+            "--fps" => options.fps = value.parse().map_err(|_| "invalid --fps")?,
+            "--map-units-per-unit" => {
+                options.map_units_per_unit =
+                    Some(value.parse().map_err(|_| "invalid --map-units-per-unit")?);
+            }
+            _ => return Err(format!("unknown glb2iqm option '{flag}'")),
+        }
+    }
+    let bytes = fs::read(&source).map_err(|e| format!("failed to read '{source}': {e}"))?;
+    write_iqm_result(&out, convert_glb_to_iqm(&bytes, options)?)
 }
 
 fn parse_and_run_pose(tail: &[String]) -> Result<(), String> {
@@ -1598,7 +1706,7 @@ pub(crate) fn run_args(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     let mut owned = args.to_vec();
-    if owned.len() >= 2 && !owned[1].starts_with("--") {
+    if owned.len() >= 2 && owned[0] != "glb2iqm" && !owned[1].starts_with("--") {
         owned[1] = resolve_target_arg(&owned[1])?;
     }
     let args = owned.as_slice();
@@ -1625,6 +1733,7 @@ pub(crate) fn run_args(args: &[String]) -> Result<(), String> {
         "rig" => parse_and_run_rig(&args[1..]),
         "validate-rig" => parse_and_run_validate_rig(&args[1..]),
         "animate" => parse_and_run_animate(&args[1..]),
+        "glb2iqm" => parse_and_run_glb2iqm(&args[1..]),
         "pose" => parse_and_run_pose(&args[1..]),
         "check-motion" => parse_and_run_check_motion(&args[1..]),
         _ => Err("invalid command; use --help".into()),
