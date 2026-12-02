@@ -15,6 +15,7 @@ pub mod hash;
 pub mod image_io;
 pub mod json;
 pub mod reproject;
+mod trim_charts;
 pub mod unwrap;
 
 pub use bake::{

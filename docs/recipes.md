@@ -316,3 +316,22 @@ with clear projected spacing, or split disconnected regions into separate shapes
 or overlapping leadwork and radii that consume the distance between junctions are rejected.
 
 See [leaded_glass.json](../examples/recipes/leaded_glass.json).
+
+### UV chart merging
+
+Chart merging is an unwrap build option. The recipe and its meshes stay the same.
+
+```sh
+armature unwrap examples/recipes/leaded_glass.json out/leaded_glass_uv --size 512 --padding 2 --chart-merge-angle 165
+```
+
+`--chart-merge-angle` is the maximum angle in degrees between neighboring face normals, in
+`[0,180)`. The original unwrap remains the default. Enabled unwrap joins eligible planar and
+near-planar surfaces when projection is injective. Small connected trim components of up to 64
+triangles can unfold along eligible edges into one metric net when it fits without flips or
+overlaps. Repeated copies get unique atlas space and the requested gutters. Charts that fail
+unfolding fall back to planar segmentation. Charts are oriented to reduce unused bounding area.
+
+The unwrap manifest reports area-weighted texels per map unit for each part and measured
+small-island occupancy. A small island has an unpadded packed bounding area of at most 64
+square texels, and its occupancy is its UV triangle area divided by the entire atlas area.

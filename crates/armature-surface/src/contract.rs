@@ -406,7 +406,8 @@ pub fn compute_part_corners(
 
     // 6. Accumulate tangents across corners sharing `(smoothing_root, chart_id, handedness_sign)`
     // so UV seams and mirrored boundaries split tangent frames cleanly!
-    type TanGroupKey = (usize, u32, i8);
+    type TanGroupKey = (usize, u32, i8, [u32; 2]);
+    let uv_key = |ti: usize, ci: usize| tri_uvs[ti][ci].map(quant_bits);
     type TanGroupAccum = ([f64; 3], [f64; 3]);
     let mut tan_groups: BTreeMap<TanGroupKey, TanGroupAccum> = BTreeMap::new();
     for (ti, angles) in corner_angles.iter().enumerate() {
@@ -416,7 +417,7 @@ pub fn compute_part_corners(
             let root = uf_find(&mut parent, ti * 3 + ci);
             let w = f64::from(ang);
             let entry = tan_groups
-                .entry((root, cid, sgn_key))
+                .entry((root, cid, sgn_key, uv_key(ti, ci)))
                 .or_insert(([0.0; 3], [0.0; 3]));
             for k in 0..3 {
                 entry.0[k] += f64::from(tri_t[ti][k]) * w;
@@ -439,7 +440,7 @@ pub fn compute_part_corners(
             let idx = ti * 3 + ci;
             let root = uf_find(&mut parent, idx);
             let n = corner_normals[idx];
-            let (ts, bs) = tan_groups[&(root, cid, sgn_key)];
+            let (ts, bs) = tan_groups[&(root, cid, sgn_key, uv_key(ti, ci))];
             let t_avg = [ts[0] as f32, ts[1] as f32, ts[2] as f32];
             let b_avg = [bs[0] as f32, bs[1] as f32, bs[2] as f32];
 
