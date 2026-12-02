@@ -81,7 +81,7 @@ fn validate_thickness_val(t: f32) -> Result<(), String> {
 
 /// Core assembler sealing an active cell subset `(i, j)` between pre-sampled `outer_grid` and `inner_grid`
 /// (`cols × (nv + 1)` vertices each).
-fn assemble_sealed_shell(
+pub(crate) fn assemble_sealed_shell(
     spec: ShellGridSpec,
     cols: usize,
     outer_grid: &[Vec3],

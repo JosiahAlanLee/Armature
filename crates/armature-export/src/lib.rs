@@ -184,6 +184,36 @@ pub fn glb_with_unit_scale(glb: &[u8], map_units_per_unit: f32) -> Result<Vec<u8
     Ok(out)
 }
 
+// The vertex attributes are shared by all primitives of the part. Index
+// accessors point into the corresponding ranges of one triangle buffer.
+fn mesh_material_primitives(
+    part: &armature_core::Part,
+    attributes: &str,
+    idx_bv: usize,
+    accessors: &mut Vec<String>,
+) -> String {
+    let primitives = part
+        .material_runs()
+        .map(|(range, material)| {
+            let idx_acc = accessors.len();
+            let offset = if range.start == 0 {
+                String::new()
+            } else {
+                format!(r#","byteOffset":{}"#, range.start * 12)
+            };
+            accessors.push(format!(
+            r#"{{"bufferView":{idx_bv}{offset},"componentType":5125,"count":{},"type":"SCALAR"}}"#,
+            range.len() * 3,
+        ));
+            format!(
+                r#"{{"attributes":{{{attributes}}},"indices":{idx_acc},"material":{material}}}"#
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(r#"{{"name":"{}","primitives":[{primitives}]}}"#, part.name)
+}
+
 pub fn glb(scene: &Scene, limits: Limits) -> Result<Vec<u8>, String> {
     scene.validate(limits)?;
     let mut bin = Vec::new();
@@ -207,6 +237,7 @@ pub fn glb(scene: &Scene, limits: Limits) -> Result<Vec<u8>, String> {
             r#"{{"buffer":0,"byteOffset":{offset},"byteLength":{},"target":34962}}"#,
             bin.len() - offset
         ));
+        let pos_acc = accessors.len();
         accessors.push(format!(
             r#"{{"bufferView":{idx},"componentType":5126,"count":{},"type":"VEC3","min":{},"max":{}}}"#,
             p.mesh.positions.len(),
@@ -223,17 +254,12 @@ pub fn glb(scene: &Scene, limits: Limits) -> Result<Vec<u8>, String> {
             r#"{{"buffer":0,"byteOffset":{offset},"byteLength":{},"target":34963}}"#,
             bin.len() - offset
         ));
-        accessors.push(format!(
-            r#"{{"bufferView":{},"componentType":5125,"count":{},"type":"SCALAR"}}"#,
-            idx + 1,
-            p.mesh.triangles.len() * 3
-        ));
         let i = meshes.len();
-        meshes.push(format!(
-            r#"{{"name":"{}","primitives":[{{"attributes":{{"POSITION":{idx}}},"indices":{},"material":{}}}]}}"#,
-            p.name,
+        meshes.push(mesh_material_primitives(
+            p,
+            &format!(r#""POSITION":{pos_acc}"#),
             idx + 1,
-            p.material
+            &mut accessors,
         ));
         let attachment = p
             .attachment
@@ -458,17 +484,8 @@ pub fn glb_textured(
                     r#"{{"buffer":0,"byteOffset":{idx_off},"byteLength":{},"target":34963}}"#,
                     bin.len() - idx_off
                 ));
-                let idx_acc = accessors.len();
-                accessors.push(format!(
-                    r#"{{"bufferView":{idx_bv},"componentType":5125,"count":{},"type":"SCALAR"}}"#,
-                    flat.indices.len()
-                ));
-
                 let mesh_idx = meshes.len();
-                meshes.push(format!(
-                    r#"{{"name":"{}","primitives":[{{"attributes":{{"POSITION":{pos_acc},"NORMAL":{nrm_acc},"TANGENT":{tan_acc},"TEXCOORD_0":{uv_acc}}},"indices":{idx_acc},"material":{}}}]}}"#,
-                    p.name, p.material
-                ));
+                meshes.push(mesh_material_primitives(p, &format!(r#""POSITION":{pos_acc},"NORMAL":{nrm_acc},"TANGENT":{tan_acc},"TEXCOORD_0":{uv_acc}"#), idx_bv, &mut accessors));
                 let attachment = p
                     .attachment
                     .as_ref()
@@ -988,17 +1005,8 @@ pub fn glb_animated(
                     r#"{{"buffer":0,"byteOffset":{idx_off},"byteLength":{},"target":34963}}"#,
                     bin.len() - idx_off
                 ));
-                let idx_acc = accessors.len();
-                accessors.push(format!(
-                    r#"{{"bufferView":{idx_bv},"componentType":5125,"count":{},"type":"SCALAR"}}"#,
-                    flat.indices.len()
-                ));
-
                 let mesh_idx = meshes.len();
-                meshes.push(format!(
-                    r#"{{"name":"{}","primitives":[{{"attributes":{{"POSITION":{pos_acc},"NORMAL":{nrm_acc},"TANGENT":{tan_acc},"TEXCOORD_0":{uv_acc},"JOINTS_0":{j_acc},"WEIGHTS_0":{w_acc}}},"indices":{idx_acc},"material":{}}}]}}"#,
-                    p.name, p.material
-                ));
+                meshes.push(mesh_material_primitives(p, &format!(r#""POSITION":{pos_acc},"NORMAL":{nrm_acc},"TANGENT":{tan_acc},"TEXCOORD_0":{uv_acc},"JOINTS_0":{j_acc},"WEIGHTS_0":{w_acc}"#), idx_bv, &mut accessors));
                 let attachment = p
                     .attachment
                     .as_ref()
@@ -1091,17 +1099,8 @@ pub fn glb_animated(
                     r#"{{"buffer":0,"byteOffset":{idx_off},"byteLength":{},"target":34963}}"#,
                     bin.len() - idx_off
                 ));
-                let idx_acc = accessors.len();
-                accessors.push(format!(
-                    r#"{{"bufferView":{idx_bv},"componentType":5125,"count":{},"type":"SCALAR"}}"#,
-                    p.mesh.triangles.len() * 3
-                ));
-
                 let mesh_idx = meshes.len();
-                meshes.push(format!(
-                    r#"{{"name":"{}","primitives":[{{"attributes":{{"POSITION":{pos_acc},"NORMAL":{nrm_acc},"JOINTS_0":{j_acc},"WEIGHTS_0":{w_acc}}},"indices":{idx_acc},"material":{}}}]}}"#,
-                    p.name, p.material
-                ));
+                meshes.push(mesh_material_primitives(p, &format!(r#""POSITION":{pos_acc},"NORMAL":{nrm_acc},"JOINTS_0":{j_acc},"WEIGHTS_0":{w_acc}"#), idx_bv, &mut accessors));
                 let attachment = p
                     .attachment
                     .as_ref()
@@ -1542,7 +1541,11 @@ pub fn verify_animated_glb_pose_reconstruction(
         let bv_i = a.req_u32("bufferView")? as usize;
         let count = a.req_u32("count")? as usize;
         let ctype = a.req_u32("componentType")?;
-        let off = bvs[bv_i].req_u32("byteOffset")? as usize;
+        let relative = a
+            .as_obj()?
+            .get("byteOffset")
+            .map_or(Ok(0), |v| v.as_u32())?;
+        let off = bvs[bv_i].req_u32("byteOffset")? as usize + relative as usize;
         Ok((off, count, ctype))
     };
 
@@ -1744,16 +1747,17 @@ pub fn verify_animated_glb_pose_reconstruction(
             .iter()
             .find(|p| p.name == mname)
             .ok_or_else(|| format!("GLB mesh '{mname}' missing in internal posed scene"))?;
-        let prim = &mval
+        let primitives = mval
             .as_obj()?
             .get("primitives")
             .ok_or("missing primitives")?
-            .as_arr()?[0];
-        let attrs = prim
+            .as_arr()?;
+        let prim = primitives.first().ok_or("mesh has no primitives")?;
+        let attr_value = prim
             .as_obj()?
             .get("attributes")
-            .ok_or("missing attributes")?
-            .as_obj()?;
+            .ok_or("missing attributes")?;
+        let attrs = attr_value.as_obj()?;
         let (p_off, v_cnt, _) = acc_offset_and_count(attrs["POSITION"].as_u32()? as usize)?;
         let (n_off, _, _) = acc_offset_and_count(attrs["NORMAL"].as_u32()? as usize)?;
         let (j_off, _, j_ctype) = acc_offset_and_count(attrs["JOINTS_0"].as_u32()? as usize)?;
@@ -1761,11 +1765,6 @@ pub fn verify_animated_glb_pose_reconstruction(
         if j_ctype != 5121 {
             return Err("expected JOINTS_0 componentType 5121 (UNSIGNED_BYTE)".into());
         }
-        let (idx_off, idx_cnt, _) = acc_offset_and_count(prim.req_u32("indices")? as usize)?;
-        if idx_cnt != exp_part.mesh.triangles.len() * 3 {
-            return Err(format!("mesh {mi} triangle index count mismatch"));
-        }
-
         let mut skinned_world_verts = Vec::with_capacity(v_cnt);
         for vi in 0..v_cnt {
             let p_attr = [
@@ -1813,17 +1812,35 @@ pub fn verify_animated_glb_pose_reconstruction(
             skinned_world_verts.push(armature_rig::pos_from_glb(pg));
         }
 
-        // Compare every triangle corner 1-to-1 with internal posed mesh:
-        for (ti, &exp_tri) in exp_part.mesh.triangles.iter().enumerate() {
-            for ci in 0..3 {
-                let glb_vi = u32::from_le_bytes(
-                    bin[idx_off + (ti * 3 + ci) * 4..idx_off + (ti * 3 + ci + 1) * 4]
-                        .try_into()
-                        .unwrap(),
-                ) as usize;
-                let recon_p = skinned_world_verts[glb_vi];
-                let exp_p = exp_part.mesh.positions[exp_tri[ci] as usize];
-                max_err = max_err.max(armature_rig::dist3(recon_p, exp_p));
+        // Compare all primitive index ranges 1-to-1 with the internal posed mesh.
+        let runs: Vec<_> = exp_part.material_runs().collect();
+        if runs.len() != primitives.len() {
+            return Err(format!("mesh {mi} primitive count mismatch"));
+        }
+        for (primitive, (run, material)) in primitives.iter().zip(runs) {
+            if primitive.as_obj()?.get("attributes") != Some(attr_value)
+                || primitive.req_u32("material")? as usize != material
+            {
+                return Err(format!(
+                    "mesh {mi} primitive attributes or material mismatch"
+                ));
+            }
+            let (idx_off, idx_cnt, _) =
+                acc_offset_and_count(primitive.req_u32("indices")? as usize)?;
+            if idx_cnt != run.len() * 3 {
+                return Err(format!("mesh {mi} triangle index count mismatch"));
+            }
+            for (ti, exp_tri) in exp_part.mesh.triangles[run].iter().enumerate() {
+                for (ci, &expected_vertex) in exp_tri.iter().enumerate() {
+                    let glb_vi = u32::from_le_bytes(
+                        bin[idx_off + (ti * 3 + ci) * 4..idx_off + (ti * 3 + ci + 1) * 4]
+                            .try_into()
+                            .unwrap(),
+                    ) as usize;
+                    let recon_p = skinned_world_verts[glb_vi];
+                    let exp_p = exp_part.mesh.positions[expected_vertex as usize];
+                    max_err = max_err.max(armature_rig::dist3(recon_p, exp_p));
+                }
             }
         }
     }
@@ -1859,6 +1876,7 @@ mod tests {
             parts: vec![Part {
                 name: "p".into(),
                 material: 0,
+                face_materials: Vec::new(),
                 role: Role::Surface,
                 attachment: Some("chest".into()),
                 mesh: Mesh {

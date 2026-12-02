@@ -7,6 +7,7 @@ use crate::contract::{
     SmoothingPolicy, SurfaceLimits, SurfaceMeshSet, SURFACE_SCHEMA_V01,
 };
 use crate::hash::{scene_connectivity_fingerprint, scene_surface_fingerprint};
+use crate::trim_charts::{self, orient_for_packing, unfold_trim, UvTri, MAX_TRIM_FACES};
 use armature_core::{cross, dot, sub, Mesh, Part, Role, Scene, Vec3};
 use armature_render::encode::{png_gray8, png_rgb8, publish_staged_dir};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -19,6 +20,8 @@ pub struct UnwrapConfig {
     /// Optional explicit per-side padding in texels (`None` => `max(2, atlas_size * 8 / 2048)`).
     pub padding_texels: Option<u32>,
     pub smoothing: SmoothingPolicy,
+    /// Maximum angle between face normals across a chart edge. Absent keeps legacy unwrap.
+    pub chart_merge_angle_deg: Option<f32>,
     /// Minimum `dot(tri_normal, chart_mean_normal)` before splitting a curved patch (`0.46` default).
     pub min_chart_normal_cos: f32,
 }
@@ -29,6 +32,7 @@ impl Default for UnwrapConfig {
             atlas_size: 2048,
             padding_texels: None,
             smoothing: SmoothingPolicy::default(),
+            chart_merge_angle_deg: None,
             min_chart_normal_cos: 0.46,
         }
     }
@@ -42,9 +46,15 @@ impl UnwrapConfig {
                 self.atlas_size
             ));
         }
+        if self
+            .chart_merge_angle_deg
+            .is_some_and(|a| !(0.0..180.0).contains(&a))
+        {
+            return Err("chart merge angle must be in [0, 180) degrees".into());
+        }
         let default_pad = ((self.atlas_size * 8) / 2048).max(2);
         let pad = self.padding_texels.unwrap_or(default_pad);
-        if pad < 1 || pad * 4 >= self.atlas_size {
+        if pad < 1 || pad >= self.atlas_size / 4 {
             return Err(format!(
                 "invalid padding_texels {pad} for atlas_size {}",
                 self.atlas_size
@@ -72,7 +82,20 @@ pub struct UnwrapStats {
     pub subpixel_faces: usize,
     pub raster_chart_texels: usize,
     pub raster_gutter_texels: usize,
+    pub chart_merge_angle_deg: Option<f32>,
+    pub small_island_count: usize,
+    pub small_island_occupied_uv_fraction: f64,
+    pub part_density: Vec<PartDensity>,
     pub worst_stretch_charts: Vec<(u32, String, f32)>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PartDensity {
+    pub name: String,
+    pub chart_count: usize,
+    pub mean_texels_per_unit: f64,
+    pub small_island_count: usize,
+    pub small_island_occupied_uv_fraction: f64,
 }
 
 /// Semantic visual importance multiplier by part naming convention (`W4-S2`: higher texel density
@@ -408,7 +431,16 @@ fn build_part_raw_charts(
     }
 
     // Build smooth manifold dual adjacency graph:
-    let crease_cos = cfg.smoothing.crease_angle_deg.to_radians().cos();
+    let crease_cos = cfg
+        .chart_merge_angle_deg
+        .unwrap_or(cfg.smoothing.crease_angle_deg)
+        .to_radians()
+        .cos()
+        - if cfg.chart_merge_angle_deg.is_some() {
+            1e-6
+        } else {
+            0.0
+        };
     let mut edge_uses: BTreeMap<(u32, u32), Vec<(usize, bool)>> = BTreeMap::new();
     for (ti, &tri) in mesh.triangles.iter().enumerate() {
         for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
@@ -427,7 +459,9 @@ fn build_part_raw_charts(
         if uses.len() == 2 && uses[0].1 != uses[1].1 {
             let t0 = uses[0].0;
             let t1 = uses[1].0;
-            if dot(face_normals[t0], face_normals[t1]) >= crease_cos {
+            if part.material_at(t0) == part.material_at(t1)
+                && dot(face_normals[t0], face_normals[t1]) >= crease_cos
+            {
                 adj[t0].push(t1);
                 adj[t1].push(t0);
             }
@@ -438,7 +472,40 @@ fn build_part_raw_charts(
     }
 
     // Initial greedy normal-cone BFS segmentation:
+    let importance = semantic_part_importance(&part.name);
+    let mut out_charts = Vec::new();
     let mut assigned = vec![false; nt];
+    if cfg.chart_merge_angle_deg.is_some() {
+        let mut seen = vec![false; nt];
+        for seed in 0..nt {
+            if seen[seed] {
+                continue;
+            }
+            let mut component = vec![seed];
+            seen[seed] = true;
+            let mut i = 0;
+            while i < component.len() {
+                for &nb in &adj[component[i]] {
+                    if !seen[nb] {
+                        component.push(nb);
+                        seen[nb] = true;
+                    }
+                }
+                i += 1;
+            }
+            if !(2..=MAX_TRIM_FACES).contains(&component.len()) {
+                continue;
+            }
+            component.sort_unstable();
+            if let Some((patch, uvs)) = unfold_trim(mesh, &face_normals, &welded, &adj, &component)
+            {
+                for &tri in &patch {
+                    assigned[tri] = true;
+                }
+                out_charts.push(make_raw_chart(part, part_index, importance, patch, uvs));
+            }
+        }
+    }
     let mut candidate_patches: Vec<Vec<usize>> = Vec::new();
     for seed in 0..nt {
         if assigned[seed] {
@@ -463,8 +530,6 @@ fn build_part_raw_charts(
     }
 
     // Verify every patch projects with ZERO flips and ZERO 2D overlaps; bisect recursively if needed!
-    let importance = semantic_part_importance(&part.name);
-    let mut out_charts = Vec::new();
     let mut work_queue: VecDeque<Vec<usize>> = candidate_patches.into();
 
     while let Some(patch) = work_queue.pop_front() {
@@ -472,40 +537,10 @@ fn build_part_raw_charts(
             .filter(|uvs| patch.len() == 1 || count_positive_area_uv_overlaps(uvs, 16, 1e-11) == 0);
 
         if let Some(mut uvs) = valid_uvs {
-            let mut min_uv = [f32::INFINITY; 2];
-            let mut max_uv = [f32::NEG_INFINITY; 2];
-            for t in &uvs {
-                for p in t {
-                    min_uv[0] = min_uv[0].min(p[0]);
-                    min_uv[1] = min_uv[1].min(p[1]);
-                    max_uv[0] = max_uv[0].max(p[0]);
-                    max_uv[1] = max_uv[1].max(p[1]);
-                }
+            if cfg.chart_merge_angle_deg.is_some() {
+                orient_for_packing(&mut uvs);
             }
-            // Shift local metric UVs so chart local origin is `(0, 0)`:
-            for t in &mut uvs {
-                for p in t {
-                    p[0] -= min_uv[0];
-                    p[1] -= min_uv[1];
-                }
-            }
-            let span = [
-                (max_uv[0] - min_uv[0]).max(1e-5),
-                (max_uv[1] - min_uv[1]).max(1e-5),
-            ];
-            let (w_area, _uv_area, l2, max_s) = compute_chart_stretch_metrics(mesh, &patch, &uvs);
-            out_charts.push(RawChart {
-                part_index,
-                part_name: part.name.clone(),
-                material: part.material,
-                importance,
-                tri_indices: patch,
-                metric_uvs: uvs,
-                max_uv: span,
-                world_area: w_area,
-                l2_stretch: l2,
-                max_stretch: max_s,
-            });
+            out_charts.push(make_raw_chart(part, part_index, importance, patch, uvs));
         } else {
             // Deterministic spatial bisection along dominant centroid spread axis (guaranteed `1 <= a < patch.len()`):
             let mut lo = [f32::INFINITY; 3];
@@ -560,6 +595,34 @@ fn build_part_raw_charts(
         }
     }
     Ok(out_charts)
+}
+
+fn make_raw_chart(
+    part: &Part,
+    part_index: usize,
+    importance: f32,
+    patch: Vec<usize>,
+    mut uvs: Vec<UvTri>,
+) -> RawChart {
+    let (lo, hi) = trim_charts::bounds(&uvs);
+    for p in uvs.iter_mut().flatten() {
+        p[0] -= lo[0];
+        p[1] -= lo[1];
+    }
+    let (world_area, _, l2_stretch, max_stretch) =
+        compute_chart_stretch_metrics(&part.mesh, &patch, &uvs);
+    RawChart {
+        part_index,
+        part_name: part.name.clone(),
+        material: part.material_at(patch[0]),
+        importance,
+        tri_indices: patch,
+        metric_uvs: uvs,
+        max_uv: [(hi[0] - lo[0]).max(1e-5), (hi[1] - lo[1]).max(1e-5)],
+        world_area,
+        l2_stretch,
+        max_stretch,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -795,6 +858,17 @@ pub fn unwrap_scene(
     let mut tpu_max = 0.0f64;
     let mut tpu_area_sum = 0.0f64;
 
+    let mut part_density: Vec<_> = surf_parts
+        .iter()
+        .map(|(_, part)| PartDensity {
+            name: part.name.clone(),
+            ..PartDensity::default()
+        })
+        .collect();
+    let mut part_area = vec![0.0; part_density.len()];
+    let mut small_island_count = 0;
+    let mut small_island_occupied_uv_fraction = 0.0;
+
     for (cid, (rc, rect)) in raw_charts.iter().zip(placed.iter()).enumerate() {
         let chart_id = cid as u32;
         let sx = rect.inner_w_px / rc.max_uv[0];
@@ -833,6 +907,16 @@ pub fn unwrap_scene(
         } else {
             f64::from(lo_tpu)
         };
+        let density = &mut part_density[rc.part_index];
+        density.chart_count += 1;
+        density.mean_texels_per_unit += chart_tpu * rc.world_area;
+        part_area[rc.part_index] += rc.world_area;
+        if rect.inner_w_px * rect.inner_h_px <= 64.0 {
+            density.small_island_count += 1;
+            density.small_island_occupied_uv_fraction += chart_uv_area;
+            small_island_count += 1;
+            small_island_occupied_uv_fraction += chart_uv_area;
+        }
         tpu_min = tpu_min.min(chart_tpu);
         tpu_max = tpu_max.max(chart_tpu);
         tpu_area_sum += chart_tpu * rc.world_area;
@@ -913,6 +997,11 @@ pub fn unwrap_scene(
     worst.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
     worst.truncate(5);
 
+    for (density, area) in part_density.iter_mut().zip(part_area) {
+        if area > 1e-12 {
+            density.mean_texels_per_unit /= area;
+        }
+    }
     let safe_mips = (2 * pad_px).ilog2();
     let stats = UnwrapStats {
         atlas_size: cfg.atlas_size,
@@ -939,6 +1028,10 @@ pub fn unwrap_scene(
         subpixel_faces: total_subpixel_faces,
         raster_chart_texels,
         raster_gutter_texels,
+        chart_merge_angle_deg: cfg.chart_merge_angle_deg,
+        small_island_count,
+        small_island_occupied_uv_fraction,
+        part_density,
         worst_stretch_charts: worst,
     };
 
@@ -957,6 +1050,11 @@ fn build_uv_diagnostic_maps(surf: &SurfaceMeshSet, pad_px: u32) -> UvDiagMaps {
     let s = surf.atlas_size as usize;
     let sf = surf.atlas_size as f32;
     let mut coverage = vec![0u8; s * s];
+    let chart_materials: BTreeMap<_, _> = surf
+        .charts
+        .iter()
+        .map(|c| (c.chart_id, c.material))
+        .collect();
     let mut chart_owner = vec![u32::MAX; s * s];
     let mut part_owner = vec![u32::MAX; s * s];
     let mut mat_owner = vec![u32::MAX; s * s];
@@ -991,7 +1089,7 @@ fn build_uv_diagnostic_maps(surf: &SurfaceMeshSet, pad_px: u32) -> UvDiagMaps {
                         coverage[idx] = 255;
                         chart_owner[idx] = tc[0].chart_id;
                         part_owner[idx] = pi as u32;
-                        mat_owner[idx] = ps.material as u32;
+                        mat_owner[idx] = chart_materials[&tc[0].chart_id] as u32;
                     }
                 }
             }
@@ -1136,6 +1234,10 @@ pub fn write_unwrap_bundle(
             )
         })
         .collect();
+    let density_json = stats.part_density.iter().map(|d| format!(
+        r#"{{"part": "{}", "chart_count": {}, "mean_texels_per_unit": {:.6}, "small_island_count": {}, "small_island_occupied_uv_fraction": {:.8}}}"#,
+        d.name, d.chart_count, d.mean_texels_per_unit, d.small_island_count, d.small_island_occupied_uv_fraction,
+    )).collect::<Vec<_>>().join(",\n    ");
     let proxy_json: Vec<String> = surf
         .proxy_frames
         .iter()
@@ -1174,6 +1276,11 @@ pub fn write_unwrap_bundle(
             "  \"subpixel_faces\": {subpx},\n",
             "  \"raster_chart_texels\": {rcov},\n",
             "  \"raster_gutter_texels\": {rgut},\n",
+            "  \"chart_merge_angle_deg\": {merge},\n",
+            "  \"small_island_bbox_texels_threshold\": 64,\n",
+            "  \"small_island_count\": {small_count},\n",
+            "  \"small_island_occupied_uv_fraction\": {small_occupancy:.8},\n",
+            "  \"part_density\": [\n    {density}\n  ],\n",
             "  \"worst_stretch_charts\": [{worst}],\n",
             "  \"proxy_fire_frames\": [{proxies}]\n",
             "}}\n"
@@ -1199,6 +1306,10 @@ pub fn write_unwrap_bundle(
         subpx = stats.subpixel_faces,
         rcov = stats.raster_chart_texels,
         rgut = stats.raster_gutter_texels,
+        merge = stats.chart_merge_angle_deg.map_or_else(|| "null".into(), |a| a.to_string()),
+        small_count = stats.small_island_count,
+        small_occupancy = stats.small_island_occupied_uv_fraction,
+        density = density_json,
         worst = worst_json.join(", "),
         proxies = proxy_json.join(", "),
     );
@@ -1259,6 +1370,43 @@ mod tests {
             [[0.3, 0.2], [0.8, 0.2], [0.5, 0.7]],
         ];
         assert_eq!(count_positive_area_uv_overlaps(&overlapping, 8, 1e-12), 1);
+    }
+
+    #[test]
+    fn opt_in_chart_merge_keeps_closed_trim_in_one_metric_net() {
+        use armature_geometry::panel::{panel_shell, PanelShell};
+        let mut scene = armature_geometry::helmet(false).unwrap();
+        scene.parts.truncate(1);
+        scene.parts[0].mesh = panel_shell(&PanelShell {
+            boundary: vec![[0., 0., 0.], [8., 0., 0.], [8., 5., 0.], [0., 5., 0.]],
+            thickness: 0.4,
+            bevel: 0.0,
+            relief: 0.0,
+            midline: None,
+            chips: None,
+        })
+        .unwrap();
+        let mut cfg = UnwrapConfig {
+            atlas_size: 256,
+            padding_texels: Some(2),
+            ..UnwrapConfig::default()
+        };
+        let (_, baseline) = unwrap_scene("trim", &scene, &cfg, SurfaceLimits::default()).unwrap();
+        cfg.chart_merge_angle_deg = Some(100.0);
+        let (merged, stats) = unwrap_scene("trim", &scene, &cfg, SurfaceLimits::default()).unwrap();
+        assert!(baseline.chart_count > 1);
+        assert_eq!(stats.chart_count, 1);
+        assert_eq!(stats.positive_area_overlaps, 0);
+        assert!((stats.mean_l2_stretch - 1.0).abs() < 1e-4);
+        assert_eq!(stats.part_density[0].chart_count, 1);
+        assert_eq!(
+            stats.part_density[0].mean_texels_per_unit,
+            stats.mean_texels_per_unit
+        );
+        let (again, _) = unwrap_scene("trim", &scene, &cfg, SurfaceLimits::default()).unwrap();
+        assert_eq!(merged, again);
+        cfg.chart_merge_angle_deg = Some(180.0);
+        assert!(unwrap_scene("trim", &scene, &cfg, SurfaceLimits::default()).is_err());
     }
 
     #[test]

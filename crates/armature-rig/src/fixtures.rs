@@ -406,6 +406,7 @@ pub fn build_deformable_limb_bundle(
         parts: vec![Part {
             name: "limb_sleeve".into(),
             material: 0,
+            face_materials: Vec::new(),
             role: Role::Surface,
             attachment: Some("upper_limb".into()),
             mesh: Mesh {

@@ -6,8 +6,11 @@
 //! recipe path anywhere it accepts a built-in fixture name. See `docs/recipes.md`.
 
 use armature_core::{Material, Mesh, Part, Role, Scene, Vec3};
+use armature_geometry::came::{came_network, panel_borders, CameGraph};
 use armature_geometry::loft::{loft_solid, Section3D};
+use armature_geometry::panel::{panel_shell, EdgeChips, PanelShell};
 use armature_geometry::socket::Socket;
+use armature_geometry::strip::{guided_strip, GuidedStrip, RaggedEnds, StripLap};
 use armature_geometry::sweep::{
     profile_beveled_rect, profile_rect, profile_rounded_rect, sweep_capped, sweep_closed_loop,
 };
@@ -172,7 +175,26 @@ pub struct SectionSpec {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum CameSource {
+    Explicit(CameGraph),
+    Panels {
+        parts: Vec<String>,
+        include_boundary: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum ShapeKind {
+    PanelShell(PanelShell),
+    CameNetwork {
+        source: CameSource,
+        normal: Vec3,
+        radius: f32,
+    },
+    GuidedStrip {
+        spec: GuidedStrip,
+        across: Count,
+    },
     Lathe {
         origin: Vec3,
         axis: Vec3,
@@ -245,6 +267,8 @@ pub enum Copies {
 pub struct Shape {
     pub kind: ShapeKind,
     pub copies: Option<Copies>,
+    pub tint: Option<Vec3>,
+    pub material_variant: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -491,9 +515,69 @@ fn parse_scatter_motif(v: &JsonValue, at: &str) -> Result<ScatterMotif, String> 
     ))
 }
 
+fn point_list(v: &JsonValue, at: &str) -> Result<Vec<Vec3>, String> {
+    arr(v, at)?
+        .iter()
+        .enumerate()
+        .map(|(i, point)| vec3(point, &format!("{at}[{i}]")))
+        .collect()
+}
+
+fn optional_num(o: &Obj, key: &str, at: &str, default: f32) -> Result<f32, String> {
+    o.get(key)
+        .map_or(Ok(default), |value| num(value, &format!("{at}.{key}")))
+}
+
+fn parse_panel_shell(o: &Obj, at: &str) -> Result<PanelShell, String> {
+    check_keys(
+        o,
+        &[
+            "boundary",
+            "thickness",
+            "bevel",
+            "relief",
+            "midline",
+            "chips",
+        ],
+        at,
+    )?;
+    let midline = o
+        .get("midline")
+        .map(|v| {
+            point_list(v, &format!("{at}.midline"))?
+                .try_into()
+                .map_err(|_| format!("{at}.midline: expected two points"))
+        })
+        .transpose()?;
+    let chips = o
+        .get("chips")
+        .map(|v| {
+            let at = format!("{at}.chips");
+            let b = obj(v, &at)?;
+            check_keys(b, &["seed", "depth", "chance"], &at)?;
+            Ok::<_, String>(EdgeChips {
+                seed: parse_u64_seed(req(b, "seed", &at)?, &at)?,
+                depth: num(req(b, "depth", &at)?, &at)?,
+                chance: optional_num(b, "chance", &at, 1.0)?,
+            })
+        })
+        .transpose()?;
+    Ok(PanelShell {
+        boundary: point_list(req(o, "boundary", at)?, &format!("{at}.boundary"))?,
+        thickness: num(req(o, "thickness", at)?, at)?,
+        bevel: optional_num(o, "bevel", at, 0.0)?,
+        relief: optional_num(o, "relief", at, 0.0)?,
+        midline,
+        chips,
+    })
+}
+
 fn parse_shape(v: &JsonValue, at: &str) -> Result<Shape, String> {
     let o = obj(v, at)?;
     let kinds = [
+        "panel_shell",
+        "came_network",
+        "guided_strip",
         "lathe",
         "lathe_shell",
         "loft",
@@ -508,10 +592,29 @@ fn parse_shape(v: &JsonValue, at: &str) -> Result<Shape, String> {
         .collect();
     if present.len() != 1 {
         return Err(format!(
-            "{at}: a shape needs exactly one of lathe, lathe_shell, loft, sweep, fascicle_bundle, surface_scatter"
+            "{at}: a shape needs exactly one of {}",
+            kinds.join(", ")
         ));
     }
-    check_keys(o, &[present[0], "copies"], at)?;
+    check_keys(o, &[present[0], "copies", "tint", "material_variant"], at)?;
+    let tint = o
+        .get("tint")
+        .map(|v| vec3(v, &format!("{at}.tint")))
+        .transpose()?;
+    if tint.is_some_and(|c| c.iter().any(|f| !(0.0..=1.0).contains(f))) {
+        return Err(format!(
+            "{at}.tint: expected linear RGB multipliers in 0..=1"
+        ));
+    }
+    let material_variant = o
+        .get("material_variant")
+        .map(|v| {
+            let at = format!("{at}.material_variant");
+            let name = string(v, &at)?;
+            identifier(&name, &at)?;
+            Ok::<_, String>(name)
+        })
+        .transpose()?;
     let at_k = format!("{at}.{}", present[0]);
     let b = obj(&o[present[0]], &at_k)?;
     let at = at_k.as_str();
@@ -521,6 +624,114 @@ fn parse_shape(v: &JsonValue, at: &str) -> Result<Shape, String> {
             .unwrap_or(Ok(Count::Lit(default)))
     };
     let kind = match present[0] {
+        "panel_shell" => ShapeKind::PanelShell(parse_panel_shell(b, at)?),
+        "came_network" => {
+            let source = if let Some(names) = b.get("panels") {
+                check_keys(b, &["panels", "include_boundary", "normal", "radius"], at)?;
+                let parts: Vec<_> = arr(names, at)?
+                    .iter()
+                    .map(|v| {
+                        let name = string(v, at)?;
+                        identifier(&name, at)?;
+                        Ok(name)
+                    })
+                    .collect::<Result<_, String>>()?;
+                if parts.is_empty() || parts.iter().collect::<BTreeSet<_>>().len() != parts.len() {
+                    return Err(format!("{at}: panels must list unique part names"));
+                }
+                CameSource::Panels {
+                    parts,
+                    include_boundary: b.get("include_boundary").map_or(Ok(false), |v| {
+                        v.as_bool()
+                            .map_err(|_| format!("{at}.include_boundary: expected a boolean"))
+                    })?,
+                }
+            } else {
+                check_keys(b, &["vertices", "edges", "normal", "radius"], at)?;
+                let vertices = point_list(req(b, "vertices", at)?, &format!("{at}.vertices"))?;
+                let edges = arr(req(b, "edges", at)?, at)?
+                    .iter()
+                    .map(|e| {
+                        let ends = arr(e, at)?;
+                        if ends.len() != 2 {
+                            return Err(format!("{at}.edges: each edge needs two vertex indices"));
+                        }
+                        let index = |end: &JsonValue| {
+                            let n = end
+                                .as_f64()
+                                .map_err(|_| format!("{at}.edges: expected an integer index"))?;
+                            if n >= 0.0 && n < vertices.len() as f64 && n.fract() == 0.0 {
+                                Ok(n as usize)
+                            } else {
+                                Err(format!("{at}.edges: expected a zero-based vertex index"))
+                            }
+                        };
+                        Ok([index(&ends[0])?, index(&ends[1])?])
+                    })
+                    .collect::<Result<_, String>>()?;
+                CameSource::Explicit(CameGraph { vertices, edges })
+            };
+            ShapeKind::CameNetwork {
+                source,
+                normal: b.get("normal").map_or(Ok([0., 0., 1.]), |v| vec3(v, at))?,
+                radius: num(req(b, "radius", at)?, at)?,
+            }
+        }
+        "guided_strip" => {
+            check_keys(
+                b,
+                &[
+                    "left",
+                    "right",
+                    "thickness",
+                    "across",
+                    "taper",
+                    "lap",
+                    "ragged",
+                ],
+                at,
+            )?;
+            let lap = b
+                .get("lap")
+                .map(|v| {
+                    let at = format!("{at}.lap");
+                    let l = obj(v, &at)?;
+                    check_keys(l, &["left", "right", "lift"], &at)?;
+                    Ok::<_, String>(StripLap {
+                        left: optional_num(l, "left", &at, 0.0)?,
+                        right: optional_num(l, "right", &at, 0.0)?,
+                        lift: optional_num(l, "lift", &at, 0.0)?,
+                    })
+                })
+                .transpose()?
+                .unwrap_or_default();
+            let ragged = b
+                .get("ragged")
+                .map(|v| {
+                    let at = format!("{at}.ragged");
+                    let r = obj(v, &at)?;
+                    check_keys(r, &["seed", "depth"], &at)?;
+                    Ok::<_, String>(RaggedEnds {
+                        seed: parse_u64_seed(req(r, "seed", &at)?, &at)?,
+                        depth: num(req(r, "depth", &at)?, &at)?,
+                    })
+                })
+                .transpose()?;
+            ShapeKind::GuidedStrip {
+                across: count_or("across", 8)?,
+                spec: GuidedStrip {
+                    left: point_list(req(b, "left", at)?, &format!("{at}.left"))?,
+                    right: point_list(req(b, "right", at)?, &format!("{at}.right"))?,
+                    thickness: num(req(b, "thickness", at)?, at)?,
+                    across: 8,
+                    taper: b
+                        .get("taper")
+                        .map_or(Ok([1.0, 1.0]), |v| pair(v, &format!("{at}.taper")))?,
+                    lap,
+                    ragged,
+                },
+            }
+        }
         "lathe" => {
             check_keys(
                 b,
@@ -792,7 +1003,12 @@ fn parse_shape(v: &JsonValue, at: &str) -> Result<Shape, String> {
             }
         }
     };
-    Ok(Shape { kind, copies })
+    Ok(Shape {
+        kind,
+        copies,
+        tint,
+        material_variant,
+    })
 }
 
 fn parse_detail(v: Option<&JsonValue>, which: &str) -> Result<BTreeMap<String, usize>, String> {
@@ -1291,6 +1507,8 @@ impl Recipe {
         for p in &self.parts {
             for s in &p.shapes {
                 match &s.kind {
+                    ShapeKind::PanelShell(_) | ShapeKind::CameNetwork { .. } => {}
+                    ShapeKind::GuidedStrip { across, .. } => note(across),
                     ShapeKind::Lathe {
                         stations,
                         segments,
@@ -1462,6 +1680,46 @@ impl Recipe {
         master: bool,
     ) -> Result<Vec<Mesh>, String> {
         let mesh = match &shape.kind {
+            ShapeKind::PanelShell(spec) => panel_shell(spec)?,
+            ShapeKind::CameNetwork {
+                source,
+                normal,
+                radius,
+            } => match source {
+                CameSource::Explicit(graph) => came_network(graph, *normal, *radius)?,
+                CameSource::Panels {
+                    parts,
+                    include_boundary,
+                } => {
+                    let mut boundaries = Vec::new();
+                    for name in parts {
+                        let part = self
+                            .parts
+                            .iter()
+                            .find(|p| p.name == *name)
+                            .ok_or_else(|| format!("unknown came panel part '{name}'"))?;
+                        let start = boundaries.len();
+                        for shape in &part.shapes {
+                            if let ShapeKind::PanelShell(spec) = &shape.kind {
+                                if shape.copies.is_some() {
+                                    return Err(format!("came panel part '{name}' uses copies; supply explicit edges"));
+                                }
+                                boundaries.push(spec.boundary.as_slice());
+                            }
+                        }
+                        if boundaries.len() == start {
+                            return Err(format!("came panel part '{name}' has no panel shells"));
+                        }
+                    }
+                    let graph = panel_borders(&boundaries, *include_boundary)?;
+                    came_network(&graph, *normal, *radius)?
+                }
+            },
+            ShapeKind::GuidedStrip { spec, across } => {
+                let mut spec = spec.clone();
+                spec.across = self.count(across, master);
+                guided_strip(&spec)?
+            }
             ShapeKind::Lathe {
                 origin,
                 axis,
@@ -1637,16 +1895,114 @@ impl Recipe {
         })
     }
 
+    fn shape_material_name(&self, part: &PartSpec, shape: &Shape) -> Option<String> {
+        let base = &self.materials[part.material].name;
+        if let Some(name) = &shape.material_variant {
+            Some(format!("{base}--variant-{name}"))
+        } else {
+            shape.tint.map(|tint| {
+                let [r, g, b] = tint.map(|v| if v == 0.0 { 0 } else { v.to_bits() });
+                format!("{base}--tint-{r:08x}{g:08x}{b:08x}")
+            })
+        }
+    }
+
+    fn scene_materials(&self) -> Result<(Vec<Material>, BTreeMap<String, usize>), String> {
+        let mut definitions = BTreeMap::new();
+        let mut references = BTreeSet::new();
+        let base_names: BTreeSet<_> = self.materials.iter().map(|m| m.name.as_str()).collect();
+        for part in &self.parts {
+            for shape in &part.shapes {
+                let Some(name) = self.shape_material_name(part, shape) else {
+                    continue;
+                };
+                if part.role != Role::Surface {
+                    return Err(format!(
+                        "part '{}': shape tints require a surface part",
+                        part.name
+                    ));
+                }
+                identifier(&name, "generated material variant ID")?;
+                if base_names.contains(name.as_str()) {
+                    return Err(format!(
+                        "material variant '{name}' conflicts with a declared material"
+                    ));
+                }
+                if let Some(tint) = shape.tint {
+                    let def = (part.material, tint);
+                    if definitions
+                        .insert(name.clone(), def)
+                        .is_some_and(|previous| previous != def)
+                    {
+                        return Err(format!("material variant '{name}' has conflicting tints"));
+                    }
+                } else {
+                    references.insert(name);
+                }
+            }
+        }
+        for name in references {
+            if !definitions.contains_key(&name) {
+                return Err(format!("material variant '{name}' has no tint definition"));
+            }
+        }
+        let mut materials = self.materials.clone();
+        let mut indices = BTreeMap::new();
+        for (name, (base, tint)) in definitions {
+            let mut material = self.materials[base].clone();
+            material.name.clone_from(&name);
+            for (c, multiplier) in material.base_color.iter_mut().zip(tint) {
+                *c *= multiplier;
+            }
+            indices.insert(name, materials.len());
+            materials.push(material);
+        }
+        Ok((materials, indices))
+    }
+
     /// Build the scene at game (`master = false`) or master detail.
     pub fn build_scene(&self, master: bool) -> Result<Scene, String> {
+        let (materials, variants) = self.scene_materials()?;
         let mut parts = Vec::with_capacity(self.parts.len());
         for p in &self.parts {
             let mut meshes = Vec::new();
+            let mut face_materials = Vec::new();
+            let has_variant = p
+                .shapes
+                .iter()
+                .any(|s| s.tint.is_some() || s.material_variant.is_some());
             for (i, s) in p.shapes.iter().enumerate() {
-                meshes.extend(
-                    self.build_shape(s, &parts, master)
-                        .map_err(|e| format!("part '{}' shape {i}: {e}", p.name))?,
-                );
+                if let ShapeKind::CameNetwork {
+                    source: CameSource::Panels { parts: panes, .. },
+                    ..
+                } = &s.kind
+                {
+                    if self
+                        .parts
+                        .iter()
+                        .filter(|pane| panes.contains(&pane.name))
+                        .any(|pane| {
+                            pane.attachment != p.attachment
+                                || pane.span_to.is_some()
+                                || p.span_to.is_some()
+                        })
+                    {
+                        return Err(format!("part '{}' shape {i}: a came network and its panes must share one rigid attachment", p.name));
+                    }
+                }
+                let built = self
+                    .build_shape(s, &parts, master)
+                    .map_err(|e| format!("part '{}' shape {i}: {e}", p.name))?;
+                if has_variant {
+                    let material = self
+                        .shape_material_name(p, s)
+                        .map_or(p.material, |name| variants[&name]);
+                    for mesh in &built {
+                        face_materials
+                            .resize(face_materials.len() + mesh.triangles.len(), material);
+                    }
+                }
+                meshes.extend(built);
             }
             let mesh = if meshes.len() == 1 {
                 meshes.pop().unwrap()
@@ -1656,15 +2012,13 @@ impl Recipe {
             parts.push(Part {
                 name: p.name.clone(),
                 material: p.material,
+                face_materials,
                 role: p.role,
                 attachment: Some(p.attachment.clone()),
                 mesh,
             });
         }
-        Ok(Scene {
-            materials: self.materials.clone(),
-            parts,
-        })
+        Ok(Scene { materials, parts })
     }
 
     pub fn sockets(&self) -> Vec<Socket> {

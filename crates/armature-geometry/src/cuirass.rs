@@ -137,6 +137,7 @@ pub fn cuirass(master: bool) -> Result<Scene, String> {
             name,
             mesh,
             material,
+            face_materials: Vec::new(),
             role: Role::Surface,
             attachment: Some(attachment.into()),
         });

@@ -670,6 +670,7 @@ mod tests {
             parts: vec![Part {
                 name: "q".into(),
                 material: 0,
+                face_materials: Vec::new(),
                 role: Role::Surface,
                 attachment: None,
                 mesh: Mesh {
