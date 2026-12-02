@@ -1,0 +1,19 @@
+{
+  "schema": "armature.recipe.v0.1",
+  "name": "leaded_glass",
+  "materials": [
+    {"name": "glass", "base_color": [0.35, 0.48, 0.62, 1], "metallic": 0.1, "roughness": 0.22}
+  ],
+  "parts": [
+    {
+      "name": "wing", "material": "glass", "attachment": "root",
+      "shapes": [
+        {"panel_shell": {
+          "boundary": [[0,0,0],[0,0,16],[0,12,18],[0,8,8],[0,13,0]],
+          "thickness": 0.6, "bevel": 0.08, "relief": 0.55,
+          "midline": [[0,4,2],[0,4,15]], "chips": {"seed": 47, "depth": 0.25, "chance": 0.5}
+        }}
+      ]
+    }
+  ]
+}

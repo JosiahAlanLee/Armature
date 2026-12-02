@@ -1818,12 +1818,12 @@ mod tests {
         for (_, pass) in &run1 {
             assert!(pass.covered_pixels > 0);
             let fc = pass.flat_color.as_ref().unwrap();
-            for i in 0..pass.silhouette.len() {
+            for (i, rgba) in fc.iter().enumerate() {
                 let fg = pass.silhouette[i] != 0;
                 assert_eq!(fg, pass.depth[i].is_finite());
                 assert_eq!(fg, pass.material_id[i] != 0);
                 assert_eq!(fg, pass.normals[i] != [0.0, 0.0, 0.0]);
-                assert_eq!(fg, fc[i][3] != 0);
+                assert_eq!(fg, rgba[3] != 0);
             }
             let png_id = encode::encode_material_id_png(pass).unwrap();
             assert_eq!(png_id, encode::encode_material_id_png(pass).unwrap());

@@ -775,8 +775,7 @@ impl SurfaceMeshSet {
         let mut indices = Vec::with_capacity(mesh.triangles.len() * 3);
 
         for (ti, &tri) in mesh.triangles.iter().enumerate() {
-            for ci in 0..3 {
-                let orig_vi = tri[ci];
+            for (ci, orig_vi) in tri.into_iter().enumerate() {
                 let ca = ps.corners[ti][ci];
                 let key: Key = (
                     orig_vi,
@@ -851,8 +850,7 @@ impl SurfaceMeshSet {
         let mut indices = Vec::with_capacity(mesh.triangles.len() * 3);
 
         for (ti, &tri) in mesh.triangles.iter().enumerate() {
-            for ci in 0..3 {
-                let orig_vi = tri[ci];
+            for (ci, orig_vi) in tri.into_iter().enumerate() {
                 let ca = ps.corners[ti][ci];
                 let key: Key = (
                     orig_vi,

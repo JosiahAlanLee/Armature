@@ -17,6 +17,7 @@ pub mod growth;
 pub mod helmet;
 pub mod lathe;
 pub mod loft;
+pub mod panel;
 pub mod recess;
 pub mod shell;
 pub mod socket;

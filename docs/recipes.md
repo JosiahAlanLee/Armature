@@ -261,3 +261,19 @@ the map-unit data.
 The same building blocks are public in `armature-geometry` for Rust users:
 `lathe_solid`, `lathe_shell`, `profile_circle`, `profile_ellipse` and `merge_meshes`, alongside the
 existing lofts, sweeps and shells.
+
+### Panel shell
+
+A shape can contain `"panel_shell": {"boundary": [[0,0,0],[8,0,0],[8,6,0],[0,6,0]], "thickness": 0.5}`.
+The boundary is a simple 3D polyline of 3 to 256 points with an implicit closing edge. It can be
+concave and can have depth as long as its projection along the winding normal stays simple.
+Winding selects the front. Thickness is symmetric along that axis, between 0.001 and 64 map units.
+
+Optional `bevel` insets the face and bevels both rims. It must be below half the thickness and
+leave the inset boundary simple. Optional signed `relief` raises or slumps the interior while
+keeping the rim fixed. An optional two-point `midline` biases the relief toward that segment.
+Optional `chips` takes `seed`, positive `depth`, and `chance` (default 1). Selected edges receive
+a seeded notch, capped relative to their length. Use a shallower depth or bevel for tight corners.
+
+The faces and rim form one indexed solid. The unwrap can keep broad planar faces together.
+See [leaded_glass.json](../examples/recipes/leaded_glass.json).

@@ -7,6 +7,7 @@
 
 use armature_core::{Material, Mesh, Part, Role, Scene, Vec3};
 use armature_geometry::loft::{loft_solid, Section3D};
+use armature_geometry::panel::{panel_shell, EdgeChips, PanelShell};
 use armature_geometry::socket::Socket;
 use armature_geometry::sweep::{
     profile_beveled_rect, profile_rect, profile_rounded_rect, sweep_capped, sweep_closed_loop,
@@ -173,6 +174,7 @@ pub struct SectionSpec {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ShapeKind {
+    PanelShell(PanelShell),
     Lathe {
         origin: Vec3,
         axis: Vec3,
@@ -491,9 +493,67 @@ fn parse_scatter_motif(v: &JsonValue, at: &str) -> Result<ScatterMotif, String> 
     ))
 }
 
+fn point_list(v: &JsonValue, at: &str) -> Result<Vec<Vec3>, String> {
+    arr(v, at)?
+        .iter()
+        .enumerate()
+        .map(|(i, point)| vec3(point, &format!("{at}[{i}]")))
+        .collect()
+}
+
+fn optional_num(o: &Obj, key: &str, at: &str, default: f32) -> Result<f32, String> {
+    o.get(key)
+        .map_or(Ok(default), |value| num(value, &format!("{at}.{key}")))
+}
+
+fn parse_panel_shell(o: &Obj, at: &str) -> Result<PanelShell, String> {
+    check_keys(
+        o,
+        &[
+            "boundary",
+            "thickness",
+            "bevel",
+            "relief",
+            "midline",
+            "chips",
+        ],
+        at,
+    )?;
+    let midline = o
+        .get("midline")
+        .map(|v| {
+            point_list(v, &format!("{at}.midline"))?
+                .try_into()
+                .map_err(|_| format!("{at}.midline: expected two points"))
+        })
+        .transpose()?;
+    let chips = o
+        .get("chips")
+        .map(|v| {
+            let at = format!("{at}.chips");
+            let b = obj(v, &at)?;
+            check_keys(b, &["seed", "depth", "chance"], &at)?;
+            Ok::<_, String>(EdgeChips {
+                seed: parse_u64_seed(req(b, "seed", &at)?, &at)?,
+                depth: num(req(b, "depth", &at)?, &at)?,
+                chance: optional_num(b, "chance", &at, 1.0)?,
+            })
+        })
+        .transpose()?;
+    Ok(PanelShell {
+        boundary: point_list(req(o, "boundary", at)?, &format!("{at}.boundary"))?,
+        thickness: num(req(o, "thickness", at)?, at)?,
+        bevel: optional_num(o, "bevel", at, 0.0)?,
+        relief: optional_num(o, "relief", at, 0.0)?,
+        midline,
+        chips,
+    })
+}
+
 fn parse_shape(v: &JsonValue, at: &str) -> Result<Shape, String> {
     let o = obj(v, at)?;
     let kinds = [
+        "panel_shell",
         "lathe",
         "lathe_shell",
         "loft",
@@ -508,7 +568,8 @@ fn parse_shape(v: &JsonValue, at: &str) -> Result<Shape, String> {
         .collect();
     if present.len() != 1 {
         return Err(format!(
-            "{at}: a shape needs exactly one of lathe, lathe_shell, loft, sweep, fascicle_bundle, surface_scatter"
+            "{at}: a shape needs exactly one of {}",
+            kinds.join(", ")
         ));
     }
     check_keys(o, &[present[0], "copies"], at)?;
@@ -521,6 +582,7 @@ fn parse_shape(v: &JsonValue, at: &str) -> Result<Shape, String> {
             .unwrap_or(Ok(Count::Lit(default)))
     };
     let kind = match present[0] {
+        "panel_shell" => ShapeKind::PanelShell(parse_panel_shell(b, at)?),
         "lathe" => {
             check_keys(
                 b,
@@ -1291,6 +1353,7 @@ impl Recipe {
         for p in &self.parts {
             for s in &p.shapes {
                 match &s.kind {
+                    ShapeKind::PanelShell(_) => {}
                     ShapeKind::Lathe {
                         stations,
                         segments,
@@ -1462,6 +1525,7 @@ impl Recipe {
         master: bool,
     ) -> Result<Vec<Mesh>, String> {
         let mesh = match &shape.kind {
+            ShapeKind::PanelShell(spec) => panel_shell(spec)?,
             ShapeKind::Lathe {
                 origin,
                 axis,
