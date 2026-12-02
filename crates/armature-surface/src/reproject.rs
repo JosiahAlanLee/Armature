@@ -754,11 +754,6 @@ pub fn reproject_to_surface(
             .ok()
             .and_then(|i| i.checked_add(1))
             .ok_or("receiver part ID overflow")?;
-        let mat_idx = part.material;
-        let mat = &scene.materials[mat_idx];
-        let expected_mat_id = (mat_idx + 1) as u32;
-        let rough_u8 = (mat.roughness.clamp(0.0, 1.0) * 255.0).round() as u8;
-        let metal_u8 = (mat.metallic.clamp(0.0, 1.0) * 255.0).round() as u8;
 
         let mut p_cov = 0usize;
         let mut p_obs = 0usize;
@@ -769,6 +764,11 @@ pub fn reproject_to_surface(
         let mut p_footprint_sum = 0.0f64;
 
         for (ti, tc) in ps.corners.iter().enumerate() {
+            let mat_idx = part.material_at(ti);
+            let mat = &scene.materials[mat_idx];
+            let expected_mat_id = (mat_idx + 1) as u32;
+            let rough_u8 = (mat.roughness.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let metal_u8 = (mat.metallic.clamp(0.0, 1.0) * 255.0).round() as u8;
             let tri = part.mesh.triangles[ti];
             let p0 = part.mesh.positions[tri[0] as usize];
             let p1 = part.mesh.positions[tri[1] as usize];
@@ -969,7 +969,7 @@ pub fn reproject_to_surface(
 
         part_reports.push(PartReprojectReport {
             part_name: part.name.clone(),
-            material: mat_idx,
+            material: part.material,
             covered_texels: p_cov,
             observed_texels: p_obs,
             tile_fallback_texels: p_tile,
@@ -1837,6 +1837,7 @@ mod tests {
         let plate = |name: &str, z: f32| Part {
             name: name.into(),
             material: 0,
+            face_materials: Vec::new(),
             role: Role::Surface,
             attachment: None,
             mesh: Mesh {
@@ -2059,6 +2060,7 @@ mod tests {
                 armature_core::Part {
                     name: "outer_box".into(),
                     material: 1, // ceramic shell completely enclosing inner_patch!
+                    face_materials: Vec::new(),
                     role: Role::Surface,
                     attachment: None,
                     mesh: armature_geometry::loft::loft_solid(
@@ -2085,6 +2087,7 @@ mod tests {
                 armature_core::Part {
                     name: "hidden_inner_patch".into(),
                     material: 0, // bronze patch strictly inside outer_box -> both depth-occluded AND material-mismatched!
+                    face_materials: Vec::new(),
                     role: Role::Surface,
                     attachment: None,
                     mesh: armature_core::Mesh {

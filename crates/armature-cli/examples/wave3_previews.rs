@@ -240,6 +240,7 @@ fn main() -> Result<(), String> {
             Part {
                 name: "frame".into(),
                 material: 0,
+                face_materials: Vec::new(),
                 role: Role::Surface,
                 attachment: None,
                 mesh: motif.panel.outer_frame,
@@ -247,6 +248,7 @@ fn main() -> Result<(), String> {
             Part {
                 name: "floor".into(),
                 material: 0,
+                face_materials: Vec::new(),
                 role: Role::Surface,
                 attachment: None,
                 mesh: motif.panel.pocket_floor,
@@ -254,6 +256,7 @@ fn main() -> Result<(), String> {
             Part {
                 name: "inlay".into(),
                 material: 1,
+                face_materials: Vec::new(),
                 role: Role::Surface,
                 attachment: None,
                 mesh: motif.panel.inset_inlay,
@@ -261,6 +264,7 @@ fn main() -> Result<(), String> {
             Part {
                 name: "arch_molding".into(),
                 material: 0,
+                face_materials: Vec::new(),
                 role: Role::Surface,
                 attachment: None,
                 mesh: motif.arch_molding,

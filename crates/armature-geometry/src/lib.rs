@@ -11,15 +11,18 @@
 //! - `helmet`: Wave 3 hollow Armored Djinn helmet, gorget, and interior `Role::ShaderProxy` (`W3-G6`)
 //! - `fixtures`: shared fixture registry for CLI and integration tests (`W3-G7`)
 
+pub mod came;
 pub mod cuirass;
 pub mod fixtures;
 pub mod growth;
 pub mod helmet;
 pub mod lathe;
 pub mod loft;
+pub mod panel;
 pub mod recess;
 pub mod shell;
 pub mod socket;
+pub mod strip;
 pub mod sweep;
 pub mod validate;
 pub mod vec;

@@ -43,7 +43,7 @@ Usage (<fixture> is a built-in fixture name or a path to a recipe .json; see doc
   armature sockets <fixture> <output.json>
   armature condition <fixture> <out_dir> [options]
   armature compare <fixture> <out_dir> [options]
-  armature unwrap <fixture> <out_dir> [--size <px>] [--padding <px>] [--master] [--max-memory-mib <mib>]
+  armature unwrap <fixture> <out_dir> [--size <px>] [--padding <px>] [--chart-merge-angle <deg>] [--master] [--max-memory-mib <mib>]
   armature bake <fixture> <out_dir> [--size <px>] [--uv <uv_dir>] [--ray-distance <u>] [--min-normal-cos <f>] [--no-ao] [--max-memory-mib <mib>]
   armature reproject <fixture> <out_dir> --uv <uv_dir> [--bake <bake_dir>] [--candidates <candidates.json> | --procedural | --emit-oracle <dir>] [--max-memory-mib <mib>]
   armature rig <fixture> <out_dir> [--max-memory-mib <mib>]
@@ -88,6 +88,7 @@ Compare options (compares game reference vs master candidate on shared cameras):
 Surface options (unwrap / bake / reproject / build --surface; default budget: 256 MiB):
   --size <px>                   Atlas resolution in {256, 512, 1024, 2048, 4096} (default: 2048)
   --padding <px>                Per-side island gutter padding in texels (default: 8 at 2048)
+  --chart-merge-angle <deg>     Enable chart merging up to this angle in [0, 180)
   --uv <uv_dir>                 Reuse validated unwrap bundle (required for reproject; optional for bake)
   --bake <bake_dir>             Compose validated master-to-game normal + ORM maps into reproject
   --ray-distance <u>            Bidirectional bake ray distance in map units (default: 0.5)
@@ -534,7 +535,7 @@ fn parse_and_run_validate(tail: &[String]) -> Result<(), String> {
 fn parse_and_run_unwrap(tail: &[String]) -> Result<(), String> {
     if tail.len() < 2 {
         return Err(format!(
-            "usage: armature unwrap <fixture> <out_dir> [--size <px>] [--padding <px>] [--master] [--max-memory-mib <mib>] (fixtures: {})",
+            "usage: armature unwrap <fixture> <out_dir> [--size <px>] [--padding <px>] [--chart-merge-angle <deg>] [--master] [--max-memory-mib <mib>] (fixtures: {})",
             fixture_names_csv()
         ));
     }
@@ -561,6 +562,13 @@ fn parse_and_run_unwrap(tail: &[String]) -> Result<(), String> {
             "--padding" => {
                 let val = tail.get(i + 1).ok_or("missing value after --padding")?;
                 cfg.padding_texels = Some(parse_positive_u32("--padding", val)?);
+                i += 2;
+            }
+            "--chart-merge-angle" => {
+                let val = tail
+                    .get(i + 1)
+                    .ok_or("missing value after --chart-merge-angle")?;
+                cfg.chart_merge_angle_deg = Some(parse_f32_flag("--chart-merge-angle", val)?);
                 i += 2;
             }
             "--max-memory-mib" => {
@@ -1715,6 +1723,152 @@ mod tests {
     }
 
     #[test]
+    fn pane_tints_keep_one_part_through_condition_atlas_and_animated_export() {
+        let root = env::temp_dir().join(format!("armature_cli_pane_tints_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let text = include_str!("../../../examples/recipes/leaded_glass.json");
+        let path = root.join("leaded_glass.json");
+        fs::write(&path, text).unwrap();
+        let fixture = path.to_str().unwrap();
+        let call = |command: &str, output: &str, options: &[&str]| {
+            let out = root.join(output);
+            let mut args = vec![command, fixture, out.to_str().unwrap()];
+            args.extend_from_slice(options);
+            run_args(&svec(&args)).unwrap();
+        };
+        let recipe = Recipe::from_json_str(text).unwrap();
+        let scene = recipe.build_scene(false).unwrap();
+        assert_eq!(scene.parts.len(), 4);
+        let pane_materials: Vec<_> = scene.parts[0]
+            .material_runs()
+            .map(|(_, id)| scene.materials[id].name.as_str())
+            .collect();
+        assert_eq!(
+            pane_materials,
+            [
+                "glass--variant-amber",
+                "glass--variant-oxide",
+                "glass--variant-smoke_teal",
+                "glass--variant-amber",
+            ]
+        );
+        let altered = text.replace("[1,0.56,0.24]", "[1,0.52,0.24]");
+        let changed = Recipe::from_json_str(&altered)
+            .unwrap()
+            .build_scene(false)
+            .unwrap();
+        assert_ne!(
+            scene_surface_fingerprint(&scene),
+            scene_surface_fingerprint(&changed)
+        );
+        assert_eq!(scene.parts[0].mesh, changed.parts[0].mesh);
+        let v = text.replace(
+            r#""material_variant": "oxide""#,
+            r#""material_variant": "amber""#,
+        );
+        assert!(Recipe::from_json_str(&v)
+            .unwrap()
+            .build_scene(false)
+            .unwrap_err()
+            .contains("conflicting"));
+        let v = text
+            .replace(
+                r#""material_variant": "oxide""#,
+                r#""material_variant": "missing""#,
+            )
+            .replace(
+                r#""material_variant": "amber", "panel_shell""#,
+                r#""material_variant": "oxide", "panel_shell""#,
+            );
+        assert!(Recipe::from_json_str(&v)
+            .unwrap()
+            .build_scene(false)
+            .unwrap_err()
+            .contains("no tint definition"));
+
+        call(
+            "condition",
+            "condition",
+            &["--size", "128", "--material-masks"],
+        );
+        let condition =
+            fs::read_to_string(root.join("condition/conditioning_manifest.json")).unwrap();
+        assert!(condition.contains("glass--variant-smoke_teal"));
+        call("build", "flat.glb", &[]);
+        call(
+            "unwrap",
+            "uv",
+            &[
+                "--size",
+                "512",
+                "--padding",
+                "2",
+                "--chart-merge-angle",
+                "165",
+            ],
+        );
+        let uv = root.join("uv");
+        call(
+            "reproject",
+            "surface",
+            &["--uv", uv.to_str().unwrap(), "--procedural"],
+        );
+        let surf = root.join("surface");
+        call(
+            "build",
+            "textured.glb",
+            &["--surface", surf.to_str().unwrap()],
+        );
+        call("rig", "rig", &[]);
+        let rig = root.join("rig");
+        call(
+            "animate",
+            "animated.glb",
+            &[
+                "--rig",
+                rig.to_str().unwrap(),
+                "--surface",
+                surf.to_str().unwrap(),
+            ],
+        );
+        call(
+            "pose",
+            "pose",
+            &[
+                "--rig",
+                rig.to_str().unwrap(),
+                "--surface",
+                surf.to_str().unwrap(),
+                "--clip",
+                "SWAY",
+                "--frame",
+                "12",
+                "--size",
+                "128",
+            ],
+        );
+        for filename in ["flat.glb", "textured.glb", "animated.glb"] {
+            let bytes = fs::read(root.join(filename)).unwrap();
+            let json_size = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+            let json = std::str::from_utf8(&bytes[20..20 + json_size]).unwrap();
+            let glb = armature_surface::json::parse_json_bounded(json).unwrap();
+            let meshes = glb.as_obj().unwrap()["meshes"].as_arr().unwrap();
+            assert_eq!(meshes.len(), 4);
+            let primitives = meshes[0].as_obj().unwrap()["primitives"].as_arr().unwrap();
+            let ids: Vec<_> = primitives
+                .iter()
+                .map(|p| p.req_u32("material").unwrap())
+                .collect();
+            assert_eq!(ids.len(), 4);
+            assert_eq!(ids[0], ids[3]);
+            assert_ne!(ids[0], ids[1]);
+            assert_ne!(ids[0], ids[2]);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn recipe_emission_survives_the_shared_atlas_and_leaves_silhouettes_unchanged() {
         let root = env::temp_dir().join(format!("armature_cli_emissive_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -1941,6 +2095,7 @@ mod tests {
         synth.parts.push(Part {
             name: "djinn_heat_shroud_proxy".into(),
             material: 1,
+            face_materials: Vec::new(),
             role: Role::ShaderProxy,
             attachment: Some("chest".into()),
             mesh: Mesh {
@@ -2103,6 +2258,7 @@ mod tests {
                 Part {
                     name: "frame".into(),
                     material: 0,
+                    face_materials: Vec::new(),
                     role: Role::Surface,
                     attachment: None,
                     mesh: motif.panel.outer_frame,
@@ -2110,6 +2266,7 @@ mod tests {
                 Part {
                     name: "floor".into(),
                     material: 0,
+                    face_materials: Vec::new(),
                     role: Role::Surface,
                     attachment: None,
                     mesh: motif.panel.pocket_floor,
@@ -2117,6 +2274,7 @@ mod tests {
                 Part {
                     name: "inlay".into(),
                     material: 1,
+                    face_materials: Vec::new(),
                     role: Role::Surface,
                     attachment: None,
                     mesh: motif.panel.inset_inlay,
@@ -2124,6 +2282,7 @@ mod tests {
                 Part {
                     name: "arch_molding".into(),
                     material: 0,
+                    face_materials: Vec::new(),
                     role: Role::Surface,
                     attachment: None,
                     mesh: motif.arch_molding,

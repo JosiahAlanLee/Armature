@@ -406,7 +406,8 @@ pub fn compute_part_corners(
 
     // 6. Accumulate tangents across corners sharing `(smoothing_root, chart_id, handedness_sign)`
     // so UV seams and mirrored boundaries split tangent frames cleanly!
-    type TanGroupKey = (usize, u32, i8);
+    type TanGroupKey = (usize, u32, i8, [u32; 2]);
+    let uv_key = |ti: usize, ci: usize| tri_uvs[ti][ci].map(quant_bits);
     type TanGroupAccum = ([f64; 3], [f64; 3]);
     let mut tan_groups: BTreeMap<TanGroupKey, TanGroupAccum> = BTreeMap::new();
     for (ti, angles) in corner_angles.iter().enumerate() {
@@ -416,7 +417,7 @@ pub fn compute_part_corners(
             let root = uf_find(&mut parent, ti * 3 + ci);
             let w = f64::from(ang);
             let entry = tan_groups
-                .entry((root, cid, sgn_key))
+                .entry((root, cid, sgn_key, uv_key(ti, ci)))
                 .or_insert(([0.0; 3], [0.0; 3]));
             for k in 0..3 {
                 entry.0[k] += f64::from(tri_t[ti][k]) * w;
@@ -439,7 +440,7 @@ pub fn compute_part_corners(
             let idx = ti * 3 + ci;
             let root = uf_find(&mut parent, idx);
             let n = corner_normals[idx];
-            let (ts, bs) = tan_groups[&(root, cid, sgn_key)];
+            let (ts, bs) = tan_groups[&(root, cid, sgn_key, uv_key(ti, ci))];
             let t_avg = [ts[0] as f32, ts[1] as f32, ts[2] as f32];
             let b_avg = [bs[0] as f32, bs[1] as f32, bs[2] as f32];
 
@@ -631,8 +632,8 @@ impl SurfaceMeshSet {
             return Err("surface part count does not match scene Role::Surface parts".into());
         }
 
-        let valid_chart_ids: BTreeSet<u32> = self.charts.iter().map(|c| c.chart_id).collect();
-        if valid_chart_ids.len() != self.charts.len() {
+        let charts_by_id: BTreeMap<_, _> = self.charts.iter().map(|c| (c.chart_id, c)).collect();
+        if charts_by_id.len() != self.charts.len() {
             return Err("duplicate chart_id in surface chart table".into());
         }
 
@@ -668,10 +669,16 @@ impl SurfaceMeshSet {
                             ps.part_name, ca.uv
                         ));
                     }
-                    if !valid_chart_ids.contains(&ca.chart_id) {
-                        return Err(format!(
+                    let chart = charts_by_id.get(&ca.chart_id).ok_or_else(|| {
+                        format!(
                             "part '{}' tri {ti} references unknown chart_id {}",
                             ps.part_name, ca.chart_id
+                        )
+                    })?;
+                    if chart.material != sp.material_at(ti) {
+                        return Err(format!(
+                            "part '{}' tri {ti} has a chart material mismatch",
+                            ps.part_name
                         ));
                     }
                     let n_len = len3(ca.normal);
@@ -775,8 +782,7 @@ impl SurfaceMeshSet {
         let mut indices = Vec::with_capacity(mesh.triangles.len() * 3);
 
         for (ti, &tri) in mesh.triangles.iter().enumerate() {
-            for ci in 0..3 {
-                let orig_vi = tri[ci];
+            for (ci, orig_vi) in tri.into_iter().enumerate() {
                 let ca = ps.corners[ti][ci];
                 let key: Key = (
                     orig_vi,
@@ -851,8 +857,7 @@ impl SurfaceMeshSet {
         let mut indices = Vec::with_capacity(mesh.triangles.len() * 3);
 
         for (ti, &tri) in mesh.triangles.iter().enumerate() {
-            for ci in 0..3 {
-                let orig_vi = tri[ci];
+            for (ci, orig_vi) in tri.into_iter().enumerate() {
                 let ca = ps.corners[ti][ci];
                 let key: Key = (
                     orig_vi,
@@ -1397,6 +1402,7 @@ mod tests {
             parts: vec![Part {
                 name: "quad".into(),
                 material: 0,
+                face_materials: Vec::new(),
                 role: Role::Surface,
                 attachment: None,
                 mesh: quad.clone(),

@@ -132,6 +132,7 @@ pub fn evaluate_posed_scene(
         posed_parts.push(Part {
             name: rp.name.clone(),
             material: rp.material,
+            face_materials: rp.face_materials.clone(),
             role: rp.role,
             attachment: rp.attachment.clone(),
             mesh: posed_mesh,
@@ -385,8 +386,8 @@ pub fn render_posed_atlas_view(
         .collect();
 
     for (ps, part) in posed_surf.parts.iter().zip(surf_parts.iter()) {
-        let emissive = posed_scene.materials[part.material].emissive;
         for (ti, tc) in ps.corners.iter().enumerate() {
+            let emissive = posed_scene.materials[part.material_at(ti)].emissive;
             let tri = part.mesh.triangles[ti];
             let p0 = part.mesh.positions[tri[0] as usize];
             let p1 = part.mesh.positions[tri[1] as usize];
@@ -546,20 +547,19 @@ pub fn render_lit_clay_rgb8(
         if part.role == Role::ShaderProxy && !include_proxies {
             continue;
         }
-        let mat = &scene.materials[part.material];
-        let mut base = [mat.base_color[0], mat.base_color[1], mat.base_color[2]];
-        if part.role == Role::ShaderProxy {
-            base = [0.95, 0.42, 0.12];
-        }
-        if let Some((ha, hb)) = highlight_parts {
-            if part.name == ha {
-                base = [0.95, 0.58, 0.16];
-            } else if part.name == hb {
-                base = [0.22, 0.72, 0.92];
+        for (ti, &tri) in part.mesh.triangles.iter().enumerate() {
+            let mat = &scene.materials[part.material_at(ti)];
+            let mut base = [mat.base_color[0], mat.base_color[1], mat.base_color[2]];
+            if part.role == Role::ShaderProxy {
+                base = [0.95, 0.42, 0.12];
             }
-        }
-
-        for &tri in &part.mesh.triangles {
+            if let Some((ha, hb)) = highlight_parts {
+                if part.name == ha {
+                    base = [0.95, 0.58, 0.16];
+                } else if part.name == hb {
+                    base = [0.22, 0.72, 0.92];
+                }
+            }
             let p0 = part.mesh.positions[tri[0] as usize];
             let p1 = part.mesh.positions[tri[1] as usize];
             let p2 = part.mesh.positions[tri[2] as usize];

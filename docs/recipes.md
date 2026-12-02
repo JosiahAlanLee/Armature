@@ -261,3 +261,98 @@ the map-unit data.
 The same building blocks are public in `armature-geometry` for Rust users:
 `lathe_solid`, `lathe_shell`, `profile_circle`, `profile_ellipse` and `merge_meshes`, alongside the
 existing lofts, sweeps and shells.
+
+### Panel shell
+
+A shape can contain `"panel_shell": {"boundary": [[0,0,0],[8,0,0],[8,6,0],[0,6,0]], "thickness": 0.5}`.
+The boundary is a simple 3D polyline of 3 to 256 points with an implicit closing edge. It can be
+concave and can have depth as long as its projection along the winding normal stays simple.
+Winding selects the front. Thickness is symmetric along that axis, between 0.001 and 64 map units.
+
+Optional `bevel` insets the face and bevels both rims. It must be below half the thickness and
+leave the inset boundary simple. Optional signed `relief` raises or slumps the interior while
+keeping the rim fixed. An optional two-point `midline` biases the relief toward that segment.
+Optional `chips` takes `seed`, positive `depth`, and `chance` (default 1). Selected edges receive
+a seeded notch, capped relative to their length. Use a shallower depth or bevel for tight corners.
+
+The faces and rim form one indexed solid. The unwrap can keep broad planar faces together.
+See [leaded_glass.json](../examples/recipes/leaded_glass.json).
+
+### Guided strip
+
+A `guided_strip` takes two guides, `left` and `right`, each a polyline of 2 to 256 3D points,
+and `thickness` in map units (0.001 to 64). Author the guides in the same direction.
+Their station counts can differ. The strip pairs them by normalized arc length and retains
+the stations from both curves. `across` selects 2 to 64 width subdivisions (default 8)
+and can reference a detail-table count. The shell thickness follows the sampled local normal.
+
+Optional `taper: [start, end]` scales the width about the strip center at the two ends
+(default `[1,1]`, factors from 0.01 to 4). The optional `lap` object extends either side
+by its `left` or `right` width in map units. A `lift` raises the extended tips along the local
+surface normal. Position adjacent strips so the flange overlaps the neighboring strip.
+Optional `ragged: {"seed": 12, "depth": 0.8}` recesses samples at both ends by seeded amounts
+bounded by the end spans. Use thinner sections or less lift for tight curvature. Local folds
+are rejected. Check clearance between distant spans when wrapping a strip tightly.
+
+See the hood and robe forms in [leaded_glass.json](../examples/recipes/leaded_glass.json).
+
+### Came network
+
+Use a `came_network` shape in a part with its own lead material. Two source forms are available:
+
+- `{"panels": ["wing"], "radius": 0.4, "normal": [1,0,0]}` reads the authored borders of all
+  panel shells in the named parts. Shared segments are emitted once, and a vertex on the
+  middle of a neighboring border splits that border for matching. Use `"include_boundary": true`
+  to also lead the perimeter. Pane bevels and chips do not move these authored centerlines.
+  The lead and panes must share a rigid attachment. For copied panels, give explicit edges.
+- `{"vertices": [[0,0,0],[4,0,0],[4,3,0]], "edges": [[0,1],[1,2]], "radius": 0.4}`
+  uses zero-based vertex indices, welds coincident points, and ignores repeated edges.
+
+`normal` (default `[0,0,1]`) defines the direction of the lead's thickness. The square profile
+extends one `radius` (0.001 to 64 map units) on either side of the centerline and to either side
+of the pane plane. It follows centerline depth across faceted panes. Junctions share cap
+vertices with their incident branches and open ends are sealed. Supply one connected graph
+with clear projected spacing, or split disconnected regions into separate shapes. Crossing
+or overlapping leadwork and radii that consume the distance between junctions are rejected.
+
+See [leaded_glass.json](../examples/recipes/leaded_glass.json).
+
+### UV chart merging
+
+Chart merging is an unwrap build option. The recipe and its meshes stay the same.
+
+```sh
+armature unwrap examples/recipes/leaded_glass.json out/leaded_glass_uv --size 512 --padding 2 --chart-merge-angle 165
+```
+
+`--chart-merge-angle` is the maximum angle in degrees between neighboring face normals, in
+`[0,180)`. The original unwrap remains the default. Enabled unwrap joins eligible planar and
+near-planar surfaces when projection is injective. Small connected trim components of up to 64
+triangles can unfold along eligible edges into one metric net when it fits without flips or
+overlaps. Repeated copies get unique atlas space and the requested gutters. Charts that fail
+unfolding fall back to planar segmentation. Charts are oriented to reduce unused bounding area.
+
+The unwrap manifest reports area-weighted texels per map unit for each part and measured
+small-island occupancy. A small island has an unpadded packed bounding area of at most 64
+square texels, and its occupancy is its UV triangle area divided by the entire atlas area.
+
+### Shape tint and material variants
+
+Add `tint` beside the shape kind and `copies`. It is a linear RGB multiplier in
+`0..=1` applied to the part material's base color. It preserves alpha, roughness,
+metallic, and emissive. Copies inherit the same tint. A part can contain tinted and
+untinted shapes while retaining its name, mesh node, joint binding, and collision identity.
+
+```json
+{"material_variant":"amber","tint":[1,0.56,0.24],
+ "panel_shell":{"boundary":[[0,0,0],[8,0,0],[8,6,0],[0,6,0]],"thickness":0.5}}
+```
+
+Optional `material_variant` gives the tint a reusable name within its base material.
+Another shape using that base can reference `"material_variant":"amber"` anywhere
+in the recipe. Conflicting definitions and undefined references are errors. A generated
+name such as `glass--variant-amber` is the material name in render manifests, artist tile
+maps, and GLB. Tint-only variants get a deterministic ID from the RGB values. The
+resulting ID must fit the existing 128-character material-name limit. These keys apply
+to surface parts. Textured GLBs use atlas color, and each material retains its own
+emission. This is pigment variation for the existing material pipeline.
