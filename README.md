@@ -4,7 +4,7 @@ Headless, CPU-first procedural asset, surface, and articulation compiler for art
 
 ## Workspace & Wave 5 CLI
 
-Dependency-free Rust workspace (`edition = "2021"`, `rust-version = "1.75"`) providing reusable procedural geometry primitives, six-view orthographic CPU conditioning, shared-camera LOD comparison, `armature.surface.v0.1` UV chart unwrapping, master-to-game BVH baking, visibility-aware diffusion reprojection (with seamless per-material tile fallback and 3D seam repair), `armature.rig.v0.1` skeletons/bindings/clips, dual-BVH 3D motion clearance verification, and static/textured/animated GLB 2.0 export. No runtime Python, Blender, network, or GPU required.
+Dependency-free Rust workspace (`edition = "2021"`, `rust-version = "1.75"`) providing reusable procedural geometry primitives, six-view orthographic CPU conditioning, shared-camera LOD comparison, `armature.surface.v0.1` UV chart unwrapping, master-to-game BVH baking, visibility-aware diffusion reprojection (with seamless per-material tile fallback and 3D seam repair), `armature.rig.v0.1` skeletons/bindings/clips, dual-BVH 3D motion clearance verification, and static, textured and animated GLB 2.0 export, and animated IQM v2 export. No runtime Python, Blender, network, or GPU required.
 
 ```sh
 cargo test --workspace --locked --offline
@@ -33,7 +33,51 @@ Your own assets: write an `armature.recipe.v0.1` JSON file and pass its path whe
 ./target/release/armature animate examples/recipes/lever_switch.json out/switch.glb --rig out/switch-rig --metres
 ```
 
-Built-in fixtures are constructed procedurally in memory (arbitrary GLB import is not yet implemented). GLBs are written in map units (32 u = 1 m); `--metres` on `build` and `animate` wraps the scene in one scaled node for glTF tools that expect metres. Untextured `build` preserves Wave 1–3 per-target GLB byte identity; `--surface <dir>` opts into `POSITION`/`NORMAL`/`TANGENT`/`TEXCOORD_0` and embedded `image/png` BaseColor/Normal/ORM maps; `animate` opts into glTF 2.0 `skins`, `JOINTS_0`/`WEIGHTS_0`, and `animations` (`256 MiB` default surface/rig working budget via `--max-memory-mib`).
+Built-in fixtures are constructed procedurally in memory. Armature-generated GLBs are written in map units (32 u = 1 m); `--metres` on `build` and `animate` wraps the scene in one scaled node for glTF tools that expect metres. Untextured `build` preserves Wave 1–3 per-target GLB byte identity; `--surface <dir>` opts into `POSITION`/`NORMAL`/`TANGENT`/`TEXCOORD_0` and embedded `image/png` BaseColor/Normal/ORM maps; `animate` opts into glTF 2.0 `skins`, `JOINTS_0`/`WEIGHTS_0`, and `animations` (`256 MiB` default surface/rig working budget via `--max-memory-mib`).
+
+## IQM v2 for UZDoom
+
+```sh
+armature rig recipe.json out/rig
+armature animate recipe.json out/native.iqm --rig out/rig --format iqm
+armature glb2iqm input.glb out/converted.iqm --fps 24
+armature glb2iqm input.glb --list
+armature glb2iqm z-up.glb out/z-up.iqm --up z
+armature glb2iqm input.glb out/walk.iqm --clip WALK
+```
+
+Native IQM uses Armature's +X-forward, Z-up map units (32 units per metre).
+The `.iqm` suffix also selects the format. Native meshes use the material name
+with a `.png` extension for the engine skin. With `--surface <dir>`, surface
+meshes store the atlas UVs and reference `base_color.png` by default. Use
+`--atlas-skin <filename>` when packaging the atlas under another name. Place
+the referenced skins where the engine can resolve them.
+
+`glb2iqm` reads the default GLB scene. The default `--up y` converts
+`[x, y, z]` to `[x, -z, y]`. With `--up z`, the source axes pass through
+and unit scaling still applies. Authored node transforms apply in both modes.
+When Z is less than half the largest horizontal extent, the converter warns
+and reports the posed scene extents in the source axes. It uses Armature's declared map-unit scale when present, otherwise 32 units per
+metre. Set `--map-units-per-unit` to override the multiplier for a particular
+asset, including `--map-units-per-unit 1` for an unmarked GLB authored in map
+units. The CLI prints the Z span across the exported poses in map units and
+metres and warns outside 8–2000 map units. `--list` prints the resampled clips,
+exported joints and posed bounding box without writing a file. `--clip NAME`
+selects one exact clip name for export or listing. The converter uses triangle lists, strips or fans, and handles embedded
+geometry accessors with byte strides, sparse overrides and normalized weights.
+Material skin references come from the base-color image filename, or the
+material name with a `.png` extension. Package the images separately. IQM
+stores one UV set with the incoming V value and four byte-normalized weights.
+The converter warns when it drops morphs, additional UV sets or influences,
+and other vertex attributes.
+
+Animations are baked at a fixed rate. Non-looping clips hold the endpoint if it
+falls between ticks. Armature loop metadata is respected when present and
+valid. UZDoom may interpolate between the baked frames. Both commands read back
+the generated IQM and print the maximum posed-vertex error per clip at sampled
+frames. Collapsed transforms with shear, required glTF extensions and external
+geometry buffers are rejected. The output skeleton can contain up to 256
+joints, including any generated rigid mesh joints.
 
 - [Scene contract v0.1](docs/scene-contract.md)
 - [Original renderer handoff (R1)](docs/renderer-handoff.md)
