@@ -32,17 +32,20 @@ pub(super) struct Animation {
 }
 
 impl Animation {
+    pub fn source_name(source: &Json, index: usize) -> Result<String, String> {
+        Ok(string(source, "name")?
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| format!("animation_{index}"), str::to_owned))
+    }
+
     pub fn load(
         glb: &Glb<'_>,
         source: &Json,
-        index: usize,
+        name: String,
         nodes: &[Node],
         fps: f32,
         warnings: &mut std::collections::BTreeSet<String>,
     ) -> Result<Self, String> {
-        let name = string(source, "name")?
-            .filter(|s| !s.is_empty())
-            .map_or_else(|| format!("animation_{index}"), str::to_owned);
         let samplers = array(source, "samplers")?;
         let mut channels = Vec::new();
         let mut last: f32 = 0.0;

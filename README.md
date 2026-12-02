@@ -41,6 +41,8 @@ Built-in fixtures are constructed procedurally in memory. Armature-generated GLB
 armature rig recipe.json out/rig
 armature animate recipe.json out/native.iqm --rig out/rig --format iqm
 armature glb2iqm input.glb out/converted.iqm --fps 24
+armature glb2iqm input.glb --list
+armature glb2iqm input.glb out/walk.iqm --clip WALK
 ```
 
 Native IQM uses Armature's +X-forward, Z-up map units (32 units per metre).
@@ -53,7 +55,11 @@ the referenced skins where the engine can resolve them.
 `glb2iqm` reads the default GLB scene and converts `[x, y, z]` to `[x, -z, y]`.
 It uses Armature's declared map-unit scale when present, otherwise 32 units per
 metre. Set `--map-units-per-unit` to override the multiplier for a particular
-asset. The converter uses triangle lists, strips or fans, and handles embedded
+asset, including `--map-units-per-unit 1` for an unmarked GLB authored in map
+units. The CLI prints the Z span across the exported poses in map units and
+metres and warns outside 8–2000 map units. `--list` prints the resampled clips,
+exported joints and posed bounding box without writing a file. `--clip NAME`
+selects one exact clip name for export or listing. The converter uses triangle lists, strips or fans, and handles embedded
 geometry accessors with byte strides, sparse overrides and normalized weights.
 Material skin references come from the base-color image filename, or the
 material name with a `.png` extension. Package the images separately. IQM

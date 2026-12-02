@@ -163,9 +163,18 @@ pub struct IqmExport {
     pub clips: Vec<IqmClipReport>,
     pub warnings: Vec<String>,
     pub joints: usize,
+    pub joint_names: Vec<String>,
+    /// Union of the decoded posed bounds in IQM Z-up map units.
+    pub bounds: [[f32; 3]; 2],
     pub meshes: usize,
     pub vertices: usize,
     pub triangles: usize,
+}
+
+impl IqmExport {
+    pub fn height_units(&self) -> f64 {
+        f64::from(self.bounds[1][2]) - f64::from(self.bounds[0][2])
+    }
 }
 
 pub(crate) fn skin_file(name: &str) -> String {
@@ -399,10 +408,19 @@ fn worlds(joints: &[Joint], locals: impl IntoIterator<Item = Trs>) -> Result<Vec
 }
 
 pub(crate) fn bind_inverses(joints: &[Joint]) -> Result<Vec<Mat4>, String> {
-    worlds(joints, joints.iter().map(|j| j.rest))?
-        .into_iter()
-        .map(inverse)
-        .collect()
+    // Match UZDoom's local inverse first, then inverse ancestors. Inverting the
+    // accumulated world matrix instead changes f32 rounding in world-space bounds.
+    let mut result = Vec::with_capacity(joints.len());
+    for (i, joint) in joints.iter().enumerate() {
+        let rest = Trs::from_channels(joint.rest.channels())?;
+        let inv_local = inverse(rest.matrix()?)?;
+        result.push(match joint.parent {
+            Some(p) if p < i => inv_local.mul(&result[p]),
+            Some(_) => return Err("IQM joints must be parent-first".into()),
+            None => inv_local,
+        });
+    }
+    Ok(result)
 }
 
 fn skin_matrices(
@@ -822,12 +840,23 @@ pub(crate) fn export(
             let index = anim.first + f;
             let actual = rb.skin(index)?;
             let actual_bounds = bounds(&rb.vertices, &actual);
-            if actual_bounds
+            if let Some((component, (decoded, stored))) = actual_bounds
                 .into_iter()
                 .zip(rb.bounds[index])
-                .any(|(a, b)| (a - b).abs() > 1e-4)
+                .enumerate()
+                .find(|(_, (a, b))| (a - b).abs() > 1e-4)
             {
-                return Err(format!("IQM bounds mismatch in '{}' frame {f}", c.name));
+                let label = [
+                    "min X",
+                    "min Y",
+                    "min Z",
+                    "max X",
+                    "max Y",
+                    "max Z",
+                    "XY radius",
+                    "radius",
+                ][component];
+                return Err(format!("IQM bounds mismatch in '{}' frame {f}, {label}: stored {stored}, decoded {decoded}", c.name));
             }
             for (v, w) in vertices.iter().zip(&rb.vertices) {
                 let err = armature_rig::dist3(point(v, &source), point(w, &actual));
@@ -845,11 +874,20 @@ pub(crate) fn export(
             max_error_units: max_error,
         });
     }
+    let mut bounds = [[f32::INFINITY; 3], [f32::NEG_INFINITY; 3]];
+    for b in rb.bounds {
+        for axis in 0..3 {
+            bounds[0][axis] = bounds[0][axis].min(b[axis]);
+            bounds[1][axis] = bounds[1][axis].max(b[axis + 3]);
+        }
+    }
     Ok(IqmExport {
         bytes: out,
         clips: reports,
         warnings: Vec::new(),
         joints: joints.len(),
+        joint_names: joints.iter().map(|j| j.name.clone()).collect(),
+        bounds,
         meshes: meshes.len(),
         vertices: vertices.len(),
         triangles: ntri as usize,
@@ -885,6 +923,57 @@ mod tests {
             prev = Some(f.q);
         }
         assert!(prev.unwrap()[3] < 0.0);
+    }
+
+    #[test]
+    fn large_pose_bounds_use_parent_first_local_inverses() {
+        // At this scale a different order of f32 matrix operations is enough
+        // to exceed the writer's bounds check tolerance.
+        let joints: Vec<_> = [
+            ([123.0, -89.0, 480.0], [1.0, 2.0, 3.0], 53.0f32),
+            ([53.0, -82.0, 151.0], [1.0, 1.0, -2.0], 35.0),
+            ([50.0, 30.0, 25.0], [-1.0, 4.0, 3.0], 74.0),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (t, axis, angle))| Joint {
+            name: format!("joint_{i}"),
+            parent: i.checked_sub(1),
+            rest: Trs {
+                t,
+                q: quat_from_axis_angle(axis, angle.to_radians()).unwrap(),
+                s: [1.0; 3],
+            },
+        })
+        .collect();
+        let vertices = [
+            [10000.0, 20000.0, 40000.0],
+            [10040.0, 20003.0, 40010.0],
+            [10020.0, 20004.0, 40100.0],
+        ]
+        .map(|pos| Vertex {
+            pos,
+            normal: [0.0, 0.0, 1.0],
+            uv: [0.0; 2],
+            joints: [2, 0, 0, 0],
+            weights: [1.0, 0.0, 0.0, 0.0],
+        });
+        let meshes = Meshes::from([(
+            ("test".into(), "test.png".into()),
+            Mesh {
+                vertices: vertices.to_vec(),
+                triangles: vec![[0, 1, 2]],
+            },
+        )]);
+        let clips = vec![Clip {
+            name: "REST".into(),
+            fps: 24.0,
+            looping: false,
+            frames: vec![joints.iter().map(|joint| joint.rest).collect()],
+        }];
+        let result = export(&joints, &meshes, clips, |_, _| Ok(vec![Mat4::IDENTITY; 3])).unwrap();
+        assert!((result.height_units() - 100.0).abs() < 0.02);
+        assert!(result.clips[0].max_error_units < 0.02);
     }
 
     #[test]

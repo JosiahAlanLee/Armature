@@ -604,6 +604,15 @@ impl Geometry<'_> {
 
 /// Convert an embedded GLB scene, resampling channels at the requested IQM frame rate.
 pub fn convert_glb_to_iqm(bytes: &[u8], options: GlbIqmOptions) -> Result<IqmExport, String> {
+    convert_glb_to_iqm_clip(bytes, options, None)
+}
+
+/// Convert one named clip, or all clips when no name is supplied.
+pub fn convert_glb_to_iqm_clip(
+    bytes: &[u8],
+    options: GlbIqmOptions,
+    clip: Option<&str>,
+) -> Result<IqmExport, String> {
     let fps = options.fps;
     if !fps.is_finite() || fps <= 0.0 {
         return Err("GLB conversion fps must be finite and positive".into());
@@ -733,18 +742,46 @@ pub fn convert_glb_to_iqm(bytes: &[u8], options: GlbIqmOptions) -> Result<IqmExp
         }
     }
     let mut anims = Vec::new();
-    for (i, a) in array(&glb.json, "animations")?.iter().enumerate() {
+    let animations = array(&glb.json, "animations")?;
+    let mut available = Vec::new();
+    for (i, a) in animations.iter().enumerate() {
+        let name = Animation::source_name(a, i)?;
+        if clip.is_some_and(|wanted| wanted != name) {
+            available.push(name);
+            continue;
+        }
         anims.push(Animation::load(
             &glb,
             a,
-            i,
+            name,
             &graph.nodes,
             fps,
             &mut geometry.warnings,
         )?);
     }
-    if anims.is_empty() {
-        anims.push(Animation::rest());
+    if animations.is_empty() {
+        let rest = Animation::rest();
+        if clip.map_or(true, |wanted| wanted == rest.name) {
+            anims.push(rest);
+        } else {
+            available.push(rest.name);
+        }
+    }
+    if let Some(wanted) = clip {
+        match anims.len() {
+            0 => {
+                return Err(format!(
+                    "GLB clip '{wanted}' not found; available: {}",
+                    available.join(", ")
+                ))
+            }
+            1 => (),
+            _ => {
+                return Err(format!(
+                    "GLB clip name '{wanted}' matches more than one animation"
+                ))
+            }
+        }
     }
     if anims
         .iter()
@@ -791,6 +828,25 @@ pub fn convert_glb_to_iqm(bytes: &[u8], options: GlbIqmOptions) -> Result<IqmExp
             .collect())
     })?;
     exported.warnings.extend(geometry.warnings);
+    let height = exported.height_units();
+    let units_per_metre = f64::from(crate::MAP_UNITS_PER_METRE);
+    if !(8.0..=2000.0).contains(&height) {
+        exported.warnings.push(format!(
+            "converted model height is {height:.4} map units ({:.4} m), outside the expected 8–2000 map units (0.25–62.5 m)",
+            height / units_per_metre
+        ));
+        let height_at_one = height / f64::from(units);
+        if height > 2000.0
+            && !map_units
+            && declared_scale.is_none()
+            && units > 1.0
+            && (8.0..=2000.0).contains(&height_at_one)
+        {
+            exported.warnings.push(format!(
+                "this unmarked GLB may already be in map units; --map-units-per-unit 1 would give a height of about {height_at_one:.4} map units"
+            ));
+        }
+    }
     Ok(exported)
 }
 
@@ -956,5 +1012,11 @@ mod tests {
             convert_glb_to_iqm(&data, options).unwrap().bytes
         );
         assert!(convert_glb_to_iqm(&data[..data.len() - 1], options).is_err());
+        let selected = convert_glb_to_iqm_clip(&data, options, Some("resample")).unwrap();
+        assert_eq!(selected.bytes, converted.bytes);
+        let missing = convert_glb_to_iqm_clip(&data, options, Some("other"))
+            .err()
+            .unwrap();
+        assert!(missing.contains("available: resample"));
     }
 }

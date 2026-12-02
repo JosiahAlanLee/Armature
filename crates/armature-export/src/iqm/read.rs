@@ -1,4 +1,4 @@
-use super::{dot, inverse, Joint, Trs, Vertex, ARRAYS, HEADER, MAGIC};
+use super::{bind_inverses, dot, Joint, Trs, Vertex, ARRAYS, HEADER, MAGIC};
 use armature_rig::Mat4;
 
 pub struct IqmAnimation {
@@ -220,7 +220,6 @@ pub fn read_iqm(bytes: &[u8]) -> Result<IqmReadback, String> {
     let mut pose_data = section(bytes, op, np, 88)?;
     let mut joints = Vec::with_capacity(nj);
     let mut specs = Vec::with_capacity(np);
-    let mut inverse_bind: Vec<Mat4> = Vec::with_capacity(nj);
     for i in 0..nj {
         let name = name(joint_data.size()?)?;
         let raw = joint_data.u32()?;
@@ -229,9 +228,14 @@ pub fn read_iqm(bytes: &[u8]) -> Result<IqmReadback, String> {
             p if (p as usize) < i => Some(p as usize),
             _ => return Err("IQM parent is not earlier than child".into()),
         };
-        let rest = Trs::from_channels(joint_data.floats()?)?;
-        let inv_local = inverse(rest.matrix()?)?;
-        inverse_bind.push(parent.map_or(inv_local, |p| inv_local.mul(&inverse_bind[p])));
+        // Keep the stored rotation here. The shared bind calculation applies
+        // the same normalization for writing bounds and for reading them back.
+        let [x, y, z, qx, qy, qz, qw, sx, sy, sz] = joint_data.floats()?;
+        let rest = Trs {
+            t: [x, y, z],
+            q: [qx, qy, qz, qw],
+            s: [sx, sy, sz],
+        };
         joints.push(Joint { name, parent, rest });
         if pose_data.u32()? != raw {
             return Err("IQM pose parent differs from bind parent".into());
@@ -304,6 +308,7 @@ pub fn read_iqm(bytes: &[u8]) -> Result<IqmReadback, String> {
         }
         bounds.push(b);
     }
+    let inverse_bind = bind_inverses(&joints)?;
     Ok(IqmReadback {
         joints,
         inverse_bind,
