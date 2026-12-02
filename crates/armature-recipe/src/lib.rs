@@ -1046,7 +1046,11 @@ impl Recipe {
         {
             let at = format!("materials[{i}]");
             let mo = obj(m, &at)?;
-            check_keys(mo, &["name", "base_color", "metallic", "roughness"], &at)?;
+            check_keys(
+                mo,
+                &["name", "base_color", "metallic", "roughness", "emissive"],
+                &at,
+            )?;
             let mname = string(req(mo, "name", &at)?, &at)?;
             identifier(&mname, &at)?;
             let bc = arr(req(mo, "base_color", &at)?, &format!("{at}.base_color"))?;
@@ -1064,10 +1068,19 @@ impl Recipe {
                     .map(|v| num(v, &format!("{at}.{k}")))
                     .unwrap_or(Ok(d))
             };
+            let emissive = mo
+                .get("emissive")
+                .map(|v| vec3(v, &format!("{at}.emissive")))
+                .transpose()?
+                .unwrap_or([0.0; 3]);
+            if emissive.iter().any(|v| !(0.0..=1.0).contains(v)) {
+                return Err(format!("{at}.emissive: channels must be in 0..=1"));
+            }
             mat_index.insert(mname.clone(), materials.len());
             materials.push(Material {
                 name: mname,
                 base_color,
+                emissive,
                 metallic: unit("metallic", 0.0)?,
                 roughness: unit("roughness", 0.8)?,
             });

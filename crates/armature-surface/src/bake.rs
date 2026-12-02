@@ -1123,6 +1123,7 @@ mod tests {
             materials: vec![Material {
                 name: mat_name.into(),
                 base_color: [0.4, 0.2, 0.1, 1.0],
+                emissive: [0.0; 3],
                 metallic: 0.8,
                 roughness: 0.4,
             }],

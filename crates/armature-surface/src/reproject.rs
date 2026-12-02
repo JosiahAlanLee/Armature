@@ -1848,6 +1848,7 @@ mod tests {
             materials: vec![Material {
                 name: "bronze".into(),
                 base_color: [0.3, 0.2, 0.1, 1.0],
+                emissive: [0.0; 3],
                 metallic: 0.8,
                 roughness: 0.4,
             }],

@@ -1714,6 +1714,127 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn recipe_emission_survives_the_shared_atlas_and_leaves_silhouettes_unchanged() {
+        let root = env::temp_dir().join(format!("armature_cli_emissive_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let original = include_str!("../../../examples/recipes/lever_switch.json");
+        let rgb = r#""name": "switch_paint","#;
+        assert!(original.contains(rgb));
+        let path = root.join("lever.json");
+        let fixture = path.to_str().unwrap();
+        let command = |name: &str, out: &str, flags: &[&str]| {
+            let output = root.join(out);
+            let mut args = vec![name, fixture, output.to_str().unwrap()];
+            args.extend_from_slice(flags);
+            run_args(&svec(&args)).unwrap();
+        };
+        fs::write(&path, original).unwrap();
+        command("condition", "neutral", &["--size", "64"]);
+        fs::write(
+            &path,
+            original.replace(rgb, &format!(r#"{rgb} "emissive": [0.42, 0.11, 0.01],"#)),
+        )
+        .unwrap();
+        command("condition", "glow", &["--size", "64"]);
+        let read = |key| fs::read(root.join(key)).unwrap();
+        assert_eq!(
+            read("neutral/front_silhouette.png"),
+            read("glow/front_silhouette.png")
+        );
+        assert_ne!(
+            read("neutral/front_flat_color.png"),
+            read("glow/front_flat_color.png")
+        );
+        assert!(String::from_utf8(read("glow/conditioning_manifest.json"))
+            .unwrap()
+            .contains(r#""emissive_linear":[0.420000,0.110000,0.010000]"#));
+
+        let rig = root.join("rig");
+        let uv = root.join("uv");
+        let surface = root.join("surface");
+        command("rig", "rig", &[]);
+        command("unwrap", "uv", &["--size", "256"]);
+        command(
+            "reproject",
+            "surface",
+            &["--uv", uv.to_str().unwrap(), "--procedural"],
+        );
+        command("build", "flat.glb", &[]);
+        command(
+            "build",
+            "textured.glb",
+            &["--surface", surface.to_str().unwrap()],
+        );
+        command("animate", "rigged.glb", &["--rig", rig.to_str().unwrap()]);
+        command(
+            "animate",
+            "both.glb",
+            &[
+                "--rig",
+                rig.to_str().unwrap(),
+                "--surface",
+                surface.to_str().unwrap(),
+            ],
+        );
+        for glb in ["flat.glb", "textured.glb", "rigged.glb", "both.glb"] {
+            let bytes = read(glb);
+            let len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+            let json = std::str::from_utf8(&bytes[20..20 + len]).unwrap();
+            assert_eq!(
+                json.matches(r#""emissiveFactor":[0.42,0.11,0.01]"#).count(),
+                1
+            );
+        }
+        command(
+            "pose",
+            "pose_glow",
+            &[
+                "--rig",
+                rig.to_str().unwrap(),
+                "--surface",
+                surface.to_str().unwrap(),
+                "--clip",
+                "THROW_ON",
+                "--frame",
+                "0",
+                "--size",
+                "64",
+            ],
+        );
+        fs::write(&path, original).unwrap();
+        command(
+            "pose",
+            "pose_plain",
+            &[
+                "--rig",
+                rig.to_str().unwrap(),
+                "--surface",
+                surface.to_str().unwrap(),
+                "--clip",
+                "THROW_ON",
+                "--frame",
+                "0",
+                "--size",
+                "64",
+            ],
+        );
+        assert_ne!(
+            read("pose_glow/front_posed.png"),
+            read("pose_plain/front_posed.png")
+        );
+        fs::write(
+            &path,
+            original.replace(rgb, &format!(r#"{rgb} "emissive": [1.01, 0.11, 0.01],"#)),
+        )
+        .unwrap();
+        assert!(run_args(&svec(&["validate", fixture]))
+            .unwrap_err()
+            .contains("emissive"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
     fn svec(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
     }
@@ -1835,6 +1956,7 @@ mod tests {
         synth.materials.push(Material {
             name: "proxy_glass".into(),
             base_color: [0.2, 0.8, 0.9, 1.0],
+            emissive: [0.0; 3],
             metallic: 0.0,
             roughness: 0.1,
         });
@@ -1965,12 +2087,14 @@ mod tests {
                 Material {
                     name: "bronze".into(),
                     base_color: [0.36, 0.19, 0.08, 1.0],
+                    emissive: [0.0; 3],
                     metallic: 0.82,
                     roughness: 0.42,
                 },
                 Material {
                     name: "ceramic".into(),
                     base_color: [0.04, 0.27, 0.28, 1.0],
+                    emissive: [0.0; 3],
                     metallic: 0.14,
                     roughness: 0.30,
                 },

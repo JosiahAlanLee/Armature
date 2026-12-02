@@ -385,6 +385,7 @@ pub fn render_posed_atlas_view(
         .collect();
 
     for (ps, part) in posed_surf.parts.iter().zip(surf_parts.iter()) {
+        let emissive = posed_scene.materials[part.material].emissive;
         for (ti, tc) in ps.corners.iter().enumerate() {
             let tri = part.mesh.triangles[ti];
             let p0 = part.mesh.positions[tri[0] as usize];
@@ -499,9 +500,15 @@ pub fn render_posed_atlas_view(
                     let lit_scale = (0.20 * ao) + 0.82 * ndotl;
 
                     rgba[pidx] = [
-                        lin_to_srgb_u8(albedo[0] * lit_scale + spec * (0.25 + 0.75 * albedo[0])),
-                        lin_to_srgb_u8(albedo[1] * lit_scale + spec * (0.25 + 0.75 * albedo[1])),
-                        lin_to_srgb_u8(albedo[2] * lit_scale + spec * (0.25 + 0.75 * albedo[2])),
+                        lin_to_srgb_u8(
+                            albedo[0] * lit_scale + spec * (0.25 + 0.75 * albedo[0]) + emissive[0],
+                        ),
+                        lin_to_srgb_u8(
+                            albedo[1] * lit_scale + spec * (0.25 + 0.75 * albedo[1]) + emissive[1],
+                        ),
+                        lin_to_srgb_u8(
+                            albedo[2] * lit_scale + spec * (0.25 + 0.75 * albedo[2]) + emissive[2],
+                        ),
                         255,
                     ];
                 }
@@ -585,9 +592,9 @@ pub fn render_lit_clay_rgb8(
             let rim = (1.0 - dot(fnrm, cam.toward_camera).clamp(0.0, 1.0)).powi(2) * 0.22;
             let shade = 0.18 + 0.78 * ndotl;
             let tri_rgb = [
-                lin_to_srgb_u8(base[0] * shade + rim),
-                lin_to_srgb_u8(base[1] * shade + rim),
-                lin_to_srgb_u8(base[2] * shade + rim * 1.1),
+                lin_to_srgb_u8(base[0] * shade + rim + mat.emissive[0]),
+                lin_to_srgb_u8(base[1] * shade + rim + mat.emissive[1]),
+                lin_to_srgb_u8(base[2] * shade + rim * 1.1 + mat.emissive[2]),
             ];
 
             for py in min_y..=max_y {
