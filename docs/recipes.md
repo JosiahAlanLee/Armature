@@ -277,3 +277,21 @@ a seeded notch, capped relative to their length. Use a shallower depth or bevel 
 
 The faces and rim form one indexed solid. The unwrap can keep broad planar faces together.
 See [leaded_glass.json](../examples/recipes/leaded_glass.json).
+
+### Guided strip
+
+A `guided_strip` takes two guides, `left` and `right`, each a polyline of 2 to 256 3D points,
+and `thickness` in map units (0.001 to 64). Author the guides in the same direction.
+Their station counts can differ. The strip pairs them by normalized arc length and retains
+the stations from both curves. `across` selects 2 to 64 width subdivisions (default 8)
+and can reference a detail-table count. The shell thickness follows the sampled local normal.
+
+Optional `taper: [start, end]` scales the width about the strip center at the two ends
+(default `[1,1]`, factors from 0.01 to 4). The optional `lap` object extends either side
+by its `left` or `right` width in map units. A `lift` raises the extended tips along the local
+surface normal. Position adjacent strips so the flange overlaps the neighboring strip.
+Optional `ragged: {"seed": 12, "depth": 0.8}` recesses samples at both ends by seeded amounts
+bounded by the end spans. Use thinner sections or less lift for tight curvature. Local folds
+are rejected. Check clearance between distant spans when wrapping a strip tightly.
+
+See the hood and robe forms in [leaded_glass.json](../examples/recipes/leaded_glass.json).

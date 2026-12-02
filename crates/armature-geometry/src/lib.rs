@@ -21,6 +21,7 @@ pub mod panel;
 pub mod recess;
 pub mod shell;
 pub mod socket;
+pub mod strip;
 pub mod sweep;
 pub mod validate;
 pub mod vec;

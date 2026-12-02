@@ -9,6 +9,7 @@ use armature_core::{Material, Mesh, Part, Role, Scene, Vec3};
 use armature_geometry::loft::{loft_solid, Section3D};
 use armature_geometry::panel::{panel_shell, EdgeChips, PanelShell};
 use armature_geometry::socket::Socket;
+use armature_geometry::strip::{guided_strip, GuidedStrip, RaggedEnds, StripLap};
 use armature_geometry::sweep::{
     profile_beveled_rect, profile_rect, profile_rounded_rect, sweep_capped, sweep_closed_loop,
 };
@@ -175,6 +176,10 @@ pub struct SectionSpec {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ShapeKind {
     PanelShell(PanelShell),
+    GuidedStrip {
+        spec: GuidedStrip,
+        across: Count,
+    },
     Lathe {
         origin: Vec3,
         axis: Vec3,
@@ -554,6 +559,7 @@ fn parse_shape(v: &JsonValue, at: &str) -> Result<Shape, String> {
     let o = obj(v, at)?;
     let kinds = [
         "panel_shell",
+        "guided_strip",
         "lathe",
         "lathe_shell",
         "loft",
@@ -583,6 +589,61 @@ fn parse_shape(v: &JsonValue, at: &str) -> Result<Shape, String> {
     };
     let kind = match present[0] {
         "panel_shell" => ShapeKind::PanelShell(parse_panel_shell(b, at)?),
+        "guided_strip" => {
+            check_keys(
+                b,
+                &[
+                    "left",
+                    "right",
+                    "thickness",
+                    "across",
+                    "taper",
+                    "lap",
+                    "ragged",
+                ],
+                at,
+            )?;
+            let lap = b
+                .get("lap")
+                .map(|v| {
+                    let at = format!("{at}.lap");
+                    let l = obj(v, &at)?;
+                    check_keys(l, &["left", "right", "lift"], &at)?;
+                    Ok::<_, String>(StripLap {
+                        left: optional_num(l, "left", &at, 0.0)?,
+                        right: optional_num(l, "right", &at, 0.0)?,
+                        lift: optional_num(l, "lift", &at, 0.0)?,
+                    })
+                })
+                .transpose()?
+                .unwrap_or_default();
+            let ragged = b
+                .get("ragged")
+                .map(|v| {
+                    let at = format!("{at}.ragged");
+                    let r = obj(v, &at)?;
+                    check_keys(r, &["seed", "depth"], &at)?;
+                    Ok::<_, String>(RaggedEnds {
+                        seed: parse_u64_seed(req(r, "seed", &at)?, &at)?,
+                        depth: num(req(r, "depth", &at)?, &at)?,
+                    })
+                })
+                .transpose()?;
+            ShapeKind::GuidedStrip {
+                across: count_or("across", 8)?,
+                spec: GuidedStrip {
+                    left: point_list(req(b, "left", at)?, &format!("{at}.left"))?,
+                    right: point_list(req(b, "right", at)?, &format!("{at}.right"))?,
+                    thickness: num(req(b, "thickness", at)?, at)?,
+                    across: 8,
+                    taper: b
+                        .get("taper")
+                        .map_or(Ok([1.0, 1.0]), |v| pair(v, &format!("{at}.taper")))?,
+                    lap,
+                    ragged,
+                },
+            }
+        }
         "lathe" => {
             check_keys(
                 b,
@@ -1354,6 +1415,7 @@ impl Recipe {
             for s in &p.shapes {
                 match &s.kind {
                     ShapeKind::PanelShell(_) => {}
+                    ShapeKind::GuidedStrip { across, .. } => note(across),
                     ShapeKind::Lathe {
                         stations,
                         segments,
@@ -1526,6 +1588,11 @@ impl Recipe {
     ) -> Result<Vec<Mesh>, String> {
         let mesh = match &shape.kind {
             ShapeKind::PanelShell(spec) => panel_shell(spec)?,
+            ShapeKind::GuidedStrip { spec, across } => {
+                let mut spec = spec.clone();
+                spec.across = self.count(across, master);
+                guided_strip(&spec)?
+            }
             ShapeKind::Lathe {
                 origin,
                 axis,
