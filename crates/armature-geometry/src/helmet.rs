@@ -105,6 +105,7 @@ pub fn helmet(master: bool) -> Result<Scene, String> {
         parts.push(Part {
             name: name.into(),
             material,
+            face_materials: Vec::new(),
             role: Role::Surface,
             attachment: Some(attachment.into()),
             mesh,
@@ -650,6 +651,7 @@ pub fn helmet(master: bool) -> Result<Scene, String> {
     parts.push(Part {
         name: "visor_void_proxy".into(),
         material: 3,
+        face_materials: Vec::new(),
         role: Role::ShaderProxy,
         attachment: Some("head".into()),
         mesh: void_proxy,

@@ -2,17 +2,17 @@
   "schema": "armature.recipe.v0.1",
   "name": "leaded_glass",
   "materials": [
-    {"name": "glass", "base_color": [0.35, 0.48, 0.62, 1], "metallic": 0.1, "roughness": 0.22},
+    {"name": "glass", "base_color": [0.68, 0.62, 0.52, 1], "metallic": 0.1, "roughness": 0.22},
     {"name": "lead", "base_color": [0.055, 0.044, 0.038, 1], "metallic": 0.65, "roughness": 0.56}
   ],
   "parts": [
     {
       "name": "wing", "material": "glass", "attachment": "root",
       "shapes": [
-        {"panel_shell": {"boundary": [[0, 0, 0], [0, 0, 16], [0, 7, 18], [0, 7, 7]], "thickness": 0.6, "bevel": 0.08, "relief": 0.55, "chips": {"seed": 47, "depth": 0.25, "chance": 0.5}}},
-        {"panel_shell": {"boundary": [[0, 7, 7], [0, 7, 18], [1, 14, 25], [2, 19, 21], [1, 15, 11]], "thickness": 0.6, "bevel": 0.08, "relief": -0.45}},
-        {"panel_shell": {"boundary": [[0, 0, 0], [0, 7, 7], [1, 15, 11], [2, 22, 10], [1, 17, 3], [0, 11, -6]], "thickness": 0.6, "bevel": 0.08, "relief": 0.7}},
-        {"panel_shell": {"boundary": [[1, 15, 11], [2, 19, 21], [4, 29, 31], [4, 26, 18], [2, 22, 10]], "thickness": 0.6, "bevel": 0.08, "relief": -0.38}}
+        {"material_variant": "amber", "tint": [1,0.56,0.24], "panel_shell": {"boundary": [[0, 0, 0], [0, 0, 16], [0, 7, 18], [0, 7, 7]], "thickness": 0.6, "bevel": 0.08, "relief": 0.55, "chips": {"seed": 47, "depth": 0.25, "chance": 0.5}}},
+        {"material_variant": "oxide", "tint": [0.82,0.28,0.18], "panel_shell": {"boundary": [[0, 7, 7], [0, 7, 18], [1, 14, 25], [2, 19, 21], [1, 15, 11]], "thickness": 0.6, "bevel": 0.08, "relief": -0.45}},
+        {"material_variant": "smoke_teal", "tint": [0.27,0.66,0.72], "panel_shell": {"boundary": [[0, 0, 0], [0, 7, 7], [1, 15, 11], [2, 22, 10], [1, 17, 3], [0, 11, -6]], "thickness": 0.6, "bevel": 0.08, "relief": 0.7}},
+        {"material_variant": "amber", "panel_shell": {"boundary": [[1, 15, 11], [2, 19, 21], [4, 29, 31], [4, 26, 18], [2, 22, 10]], "thickness": 0.6, "bevel": 0.08, "relief": -0.38}}
       ]
     },
     {
@@ -22,11 +22,11 @@
       ]
     },
     {
-      "name": "robe_shard", "material": "glass", "attachment": "root",
+      "name": "robe_shard", "material": "glass", "attachment": "drape",
       "shapes": [
-        {"guided_strip": {
-          "left": [[0,-15,12],[-2,-14,4],[1,-17,-10]],
-          "right": [[0,-7,12],[-3,-8,6],[-2,-8,1],[2,-10,-12]],
+        {"tint": [0.38,0.45,0.52], "guided_strip": {
+          "left": [[0,-15,12],[-2,-14,1],[1,-17,-22]],
+          "right": [[0,-7,12],[-3,-8,4],[-2,-8,-3],[2,-10,-24]],
           "thickness": 0.45, "across": 6, "taper": [0.95,0.55],
           "lap": {"right": 1.1, "lift": 0.4}, "ragged": {"seed": 12, "depth": 0.8}
         }}
@@ -35,12 +35,24 @@
     {
       "name": "hood", "material": "glass", "attachment": "root",
       "shapes": [
-        {"guided_strip": {
+        {"tint": [0.24,0.29,0.37], "guided_strip": {
           "left": [[2,-17,16],[2,-17,21],[2,-12,27],[2,-7,21],[2,-7,16]],
           "right": [[-5,-16,16],[-5,-16,18],[-5,-16,20],[-5,-12,24.8],[-5,-8,20],[-5,-8,18],[-5,-8,16]],
           "thickness": 0.55, "across": 5, "lap": {"left": 0.7, "lift": 0.38}
         }}
       ]
     }
-  ]
+  ],
+  "rig": {
+    "joints": [
+      {"name": "root", "pivot": [0,0,0]},
+      {"name": "drape", "parent": "root", "pivot": [0,-11,12]}
+    ],
+    "allowed_overlaps": [["leadwork", "wing"]],
+    "clips": [
+      {"name": "SWAY", "fps": 24, "frames": 25, "tracks": [
+        {"joint": "drape", "axis": [0,0,1], "keys": [[0,0],[12,17],[24,0]]}
+      ]}
+    ]
+  }
 }

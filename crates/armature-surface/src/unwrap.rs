@@ -459,7 +459,9 @@ fn build_part_raw_charts(
         if uses.len() == 2 && uses[0].1 != uses[1].1 {
             let t0 = uses[0].0;
             let t1 = uses[1].0;
-            if dot(face_normals[t0], face_normals[t1]) >= crease_cos {
+            if part.material_at(t0) == part.material_at(t1)
+                && dot(face_normals[t0], face_normals[t1]) >= crease_cos
+            {
                 adj[t0].push(t1);
                 adj[t1].push(t0);
             }
@@ -612,7 +614,7 @@ fn make_raw_chart(
     RawChart {
         part_index,
         part_name: part.name.clone(),
-        material: part.material,
+        material: part.material_at(patch[0]),
         importance,
         tri_indices: patch,
         metric_uvs: uvs,
@@ -1048,6 +1050,11 @@ fn build_uv_diagnostic_maps(surf: &SurfaceMeshSet, pad_px: u32) -> UvDiagMaps {
     let s = surf.atlas_size as usize;
     let sf = surf.atlas_size as f32;
     let mut coverage = vec![0u8; s * s];
+    let chart_materials: BTreeMap<_, _> = surf
+        .charts
+        .iter()
+        .map(|c| (c.chart_id, c.material))
+        .collect();
     let mut chart_owner = vec![u32::MAX; s * s];
     let mut part_owner = vec![u32::MAX; s * s];
     let mut mat_owner = vec![u32::MAX; s * s];
@@ -1082,7 +1089,7 @@ fn build_uv_diagnostic_maps(surf: &SurfaceMeshSet, pad_px: u32) -> UvDiagMaps {
                         coverage[idx] = 255;
                         chart_owner[idx] = tc[0].chart_id;
                         part_owner[idx] = pi as u32;
-                        mat_owner[idx] = ps.material as u32;
+                        mat_owner[idx] = chart_materials[&tc[0].chart_id] as u32;
                     }
                 }
             }

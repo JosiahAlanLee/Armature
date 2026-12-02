@@ -31,10 +31,42 @@ pub struct Part {
     pub name: String,
     /// Zero-based material index; conditioning ID is index + 1.
     pub material: usize,
+    /// Per-triangle material override. An empty vector uses the part default.
+    pub face_materials: Vec<usize>,
     pub role: Role,
     /// Future rig/socket identifier, not an animated transform.
     pub attachment: Option<String>,
     pub mesh: Mesh,
+}
+
+impl Part {
+    pub fn material_at(&self, triangle: usize) -> usize {
+        self.face_materials
+            .get(triangle)
+            .copied()
+            .unwrap_or(self.material)
+    }
+
+    pub fn material_runs(&self) -> impl Iterator<Item = (std::ops::Range<usize>, usize)> + '_ {
+        let mut first = 0;
+        std::iter::from_fn(move || {
+            if first == self.mesh.triangles.len() {
+                return None;
+            }
+            let material = self.material_at(first);
+            let count = if self.face_materials.is_empty() {
+                self.mesh.triangles.len()
+            } else {
+                self.face_materials[first..]
+                    .iter()
+                    .take_while(|&&m| m == material)
+                    .count()
+            };
+            let run = first..first + count;
+            first += count;
+            Some((run, material))
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -140,6 +172,13 @@ impl Scene {
             {
                 return Err(format!("invalid or duplicate part: {}", p.name));
             }
+            if !p.face_materials.is_empty()
+                && (p.role != Role::Surface
+                    || p.face_materials.len() != p.mesh.triangles.len()
+                    || p.face_materials.iter().any(|&m| m >= self.materials.len()))
+            {
+                return Err(format!("invalid per-face materials: {}", p.name));
+            }
             let m = &p.mesh;
             nv = nv
                 .checked_add(m.positions.len())
@@ -188,6 +227,7 @@ mod tests {
             parts: vec![Part {
                 name: "test".into(),
                 material: 0,
+                face_materials: Vec::new(),
                 role: Role::Surface,
                 attachment: None,
                 mesh: Mesh {

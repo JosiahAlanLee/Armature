@@ -183,7 +183,7 @@ impl SurfaceBvh {
                 ];
                 tris.push(MasterTri {
                     part_id: pid,
-                    material: part.material,
+                    material: part.material_at(ti),
                     p0,
                     p1,
                     p2,
@@ -674,6 +674,18 @@ pub fn bake_master_to_game(
         .filter(|p| p.role == Role::Surface)
         .collect();
 
+    // Match semantic material identity when the tables have different orders.
+    let master_materials: Vec<_> = game_scene
+        .materials
+        .iter()
+        .map(|mat| {
+            master_scene
+                .materials
+                .iter()
+                .position(|m| m.name == mat.name)
+                .unwrap_or(usize::MAX)
+        })
+        .collect();
     let mut part_reports = Vec::with_capacity(surf_parts.len());
     let mut total_cov = 0usize;
     let mut total_valid = 0usize;
@@ -682,15 +694,6 @@ pub fn bake_master_to_game(
 
     for (pi, (ps, low_part)) in surf.parts.iter().zip(surf_parts.iter()).enumerate() {
         let _ = pi;
-        let mat = &game_scene.materials[low_part.material];
-        // Match semantic material identity, not table position (tables may be reordered).
-        let expected_material = master_scene
-            .materials
-            .iter()
-            .position(|m| m.name == mat.name)
-            .unwrap_or(usize::MAX);
-        let rough_u8 = (mat.roughness.clamp(0.0, 1.0) * 255.0).round() as u8;
-        let metal_u8 = (mat.metallic.clamp(0.0, 1.0) * 255.0).round() as u8;
         let expected_pid = if cfg.enforce_part_correspondence {
             Some(
                 bvh.part_name_to_id
@@ -709,6 +712,11 @@ pub fn bake_master_to_game(
         let mut p_dist_sum = 0.0f64;
 
         for (ti, tc) in ps.corners.iter().enumerate() {
+            let material = low_part.material_at(ti);
+            let mat = &game_scene.materials[material];
+            let expected_material = master_materials[material];
+            let rough_u8 = (mat.roughness.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let metal_u8 = (mat.metallic.clamp(0.0, 1.0) * 255.0).round() as u8;
             let tri = low_part.mesh.triangles[ti];
             let p0 = low_part.mesh.positions[tri[0] as usize];
             let p1 = low_part.mesh.positions[tri[1] as usize];
@@ -1130,6 +1138,7 @@ mod tests {
             parts: vec![Part {
                 name: part_name.into(),
                 material: 0,
+                face_materials: Vec::new(),
                 role: Role::Surface,
                 attachment: None,
                 mesh: Mesh {
@@ -1215,6 +1224,7 @@ mod tests {
                 Part {
                     name: "panel".into(),
                     material: 0,
+                    face_materials: Vec::new(),
                     role: Role::Surface,
                     attachment: None,
                     // Reversed winding (`-Z` normal) 0.20 u behind `low`:
@@ -1231,6 +1241,7 @@ mod tests {
                 Part {
                     name: "panel_proxy".into(),
                     material: 0,
+                    face_materials: Vec::new(),
                     role: Role::ShaderProxy,
                     attachment: None,
                     mesh: low.parts[0].mesh.clone(),
@@ -1255,6 +1266,7 @@ mod tests {
         thin_and_proxy.parts = vec![Part {
             name: "other_part".into(),
             material: 0,
+            face_materials: Vec::new(),
             role: Role::Surface,
             attachment: None,
             mesh: low.parts[0].mesh.clone(),

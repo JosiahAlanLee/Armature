@@ -335,3 +335,24 @@ unfolding fall back to planar segmentation. Charts are oriented to reduce unused
 The unwrap manifest reports area-weighted texels per map unit for each part and measured
 small-island occupancy. A small island has an unpadded packed bounding area of at most 64
 square texels, and its occupancy is its UV triangle area divided by the entire atlas area.
+
+### Shape tint and material variants
+
+Add `tint` beside the shape kind and `copies`. It is a linear RGB multiplier in
+`0..=1` applied to the part material's base color. It preserves alpha, roughness,
+metallic, and emissive. Copies inherit the same tint. A part can contain tinted and
+untinted shapes while retaining its name, mesh node, joint binding, and collision identity.
+
+```json
+{"material_variant":"amber","tint":[1,0.56,0.24],
+ "panel_shell":{"boundary":[[0,0,0],[8,0,0],[8,6,0],[0,6,0]],"thickness":0.5}}
+```
+
+Optional `material_variant` gives the tint a reusable name within its base material.
+Another shape using that base can reference `"material_variant":"amber"` anywhere
+in the recipe. Conflicting definitions and undefined references are errors. A generated
+name such as `glass--variant-amber` is the material name in render manifests, artist tile
+maps, and GLB. Tint-only variants get a deterministic ID from the RGB values. The
+resulting ID must fit the existing 128-character material-name limit. These keys apply
+to surface parts. Textured GLBs use atlas color, and each material retains its own
+emission. This is pigment variation for the existing material pipeline.

@@ -176,6 +176,7 @@ pub fn scene_surface_fingerprint(scene: &Scene) -> String {
     let mut used_mats = std::collections::BTreeSet::new();
     for p in scene.parts.iter().filter(|p| p.role == Role::Surface) {
         used_mats.insert(p.material);
+        used_mats.extend(p.face_materials.iter().copied());
     }
     h.update_u32(used_mats.len() as u32);
     for &mi in &used_mats {
@@ -197,6 +198,13 @@ pub fn scene_surface_fingerprint(scene: &Scene) -> String {
     for p in scene.parts.iter().filter(|p| p.role == Role::Surface) {
         h.update_str(&p.name);
         h.update_u32(p.material as u32);
+        if !p.face_materials.is_empty() {
+            h.update_str("armature.face_materials.v0.1");
+            h.update_u32(p.face_materials.len() as u32);
+            for &id in &p.face_materials {
+                h.update_u32(id as u32);
+            }
+        }
         match &p.attachment {
             Some(att) => {
                 h.update(&[1]);
@@ -234,6 +242,13 @@ pub fn scene_connectivity_fingerprint(scene: &Scene) -> String {
     for p in scene.parts.iter().filter(|p| p.role == Role::Surface) {
         h.update_str(&p.name);
         h.update_u32(p.material as u32);
+        if !p.face_materials.is_empty() {
+            h.update_str("armature.face_materials.v0.1");
+            h.update_u32(p.face_materials.len() as u32);
+            for &id in &p.face_materials {
+                h.update_u32(id as u32);
+            }
+        }
         h.update_u32(p.mesh.positions.len() as u32);
         h.update_u32(p.mesh.triangles.len() as u32);
         for &tri in &p.mesh.triangles {

@@ -243,11 +243,13 @@ pub fn resolve_material_mask_ids(
                 if p.role == Role::ShaderProxy && !include_shader_proxies {
                     continue;
                 }
-                let id = u32::try_from(p.material)
-                    .ok()
-                    .and_then(|m| m.checked_add(1))
-                    .ok_or("material ID overflow")?;
-                set.insert(id);
+                for (_, material) in p.material_runs() {
+                    let id = u32::try_from(material)
+                        .ok()
+                        .and_then(|m| m.checked_add(1))
+                        .ok_or("material ID overflow")?;
+                    set.insert(id);
+                }
             }
             set.into_iter().collect()
         }
@@ -1020,18 +1022,19 @@ fn render_view_internal(
         if part.role == Role::ShaderProxy && !options.include_shader_proxies {
             continue;
         }
-        let mat_id = u32::try_from(part.material)
-            .ok()
-            .and_then(|m| m.checked_add(1))
-            .ok_or("material ID overflow")?;
         let part_id = u32::try_from(part_index)
             .ok()
             .and_then(|i| i.checked_add(1))
             .ok_or("part ID overflow")?;
-        let material = &scene.materials[part.material];
         let positions = &part.mesh.positions;
 
-        for tri in &part.mesh.triangles {
+        for (ti, tri) in part.mesh.triangles.iter().enumerate() {
+            let material_index = part.material_at(ti);
+            let material = &scene.materials[material_index];
+            let mat_id = u32::try_from(material_index)
+                .ok()
+                .and_then(|m| m.checked_add(1))
+                .ok_or("material ID overflow")?;
             let a = positions[tri[0] as usize].map(f64::from);
             let b = positions[tri[1] as usize].map(f64::from);
             let c = positions[tri[2] as usize].map(f64::from);
@@ -1333,6 +1336,7 @@ mod tests {
             .map(|(name, mat, q)| Part {
                 name: name.into(),
                 material: mat,
+                face_materials: Vec::new(),
                 role: Role::Surface,
                 attachment: None,
                 mesh: Mesh {
@@ -1386,6 +1390,7 @@ mod tests {
                 Part {
                     name: "far_plate".into(),
                     material: 0,
+                    face_materials: Vec::new(),
                     role: Role::Surface,
                     attachment: None,
                     mesh: Mesh {
@@ -1401,6 +1406,7 @@ mod tests {
                 Part {
                     name: "near_first".into(),
                     material: 1,
+                    face_materials: Vec::new(),
                     role: Role::Surface,
                     attachment: None,
                     mesh: Mesh {
@@ -1416,6 +1422,7 @@ mod tests {
                 Part {
                     name: "near_coplanar_second".into(),
                     material: 2,
+                    face_materials: Vec::new(),
                     role: Role::Surface,
                     attachment: None,
                     mesh: Mesh {
@@ -1456,6 +1463,7 @@ mod tests {
             parts: vec![Part {
                 name: "backfacing".into(),
                 material: 0,
+                face_materials: Vec::new(),
                 role: Role::Surface,
                 attachment: None,
                 mesh: Mesh {
@@ -1509,6 +1517,7 @@ mod tests {
             parts: vec![Part {
                 name: "slanted_slab".into(),
                 material: 2,
+                face_materials: Vec::new(),
                 role: Role::Surface,
                 attachment: None,
                 mesh: Mesh {
@@ -1553,6 +1562,7 @@ mod tests {
             parts: vec![Part {
                 name: "tessellated_plate".into(),
                 material: 0,
+                face_materials: Vec::new(),
                 role: Role::Surface,
                 attachment: None,
                 mesh: Mesh {
@@ -1600,6 +1610,7 @@ mod tests {
             parts: vec![Part {
                 name: "closed_box".into(),
                 material: 1,
+                face_materials: Vec::new(),
                 role: Role::Surface,
                 attachment: None,
                 mesh: single_closed_box_mesh(5.0),
@@ -1648,6 +1659,7 @@ mod tests {
             parts: vec![Part {
                 name: "tilted_plate".into(),
                 material: 2,
+                face_materials: Vec::new(),
                 role: Role::Surface,
                 attachment: None,
                 mesh: Mesh {
@@ -1689,6 +1701,7 @@ mod tests {
                 Part {
                     name: "armor_surface".into(),
                     material: 0,
+                    face_materials: Vec::new(),
                     role: Role::Surface,
                     attachment: None,
                     mesh: Mesh {
@@ -1704,6 +1717,7 @@ mod tests {
                 Part {
                     name: "aura_proxy".into(),
                     material: 1,
+                    face_materials: Vec::new(),
                     role: Role::ShaderProxy,
                     attachment: None,
                     mesh: Mesh {

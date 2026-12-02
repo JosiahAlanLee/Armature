@@ -632,8 +632,8 @@ impl SurfaceMeshSet {
             return Err("surface part count does not match scene Role::Surface parts".into());
         }
 
-        let valid_chart_ids: BTreeSet<u32> = self.charts.iter().map(|c| c.chart_id).collect();
-        if valid_chart_ids.len() != self.charts.len() {
+        let charts_by_id: BTreeMap<_, _> = self.charts.iter().map(|c| (c.chart_id, c)).collect();
+        if charts_by_id.len() != self.charts.len() {
             return Err("duplicate chart_id in surface chart table".into());
         }
 
@@ -669,10 +669,16 @@ impl SurfaceMeshSet {
                             ps.part_name, ca.uv
                         ));
                     }
-                    if !valid_chart_ids.contains(&ca.chart_id) {
-                        return Err(format!(
+                    let chart = charts_by_id.get(&ca.chart_id).ok_or_else(|| {
+                        format!(
                             "part '{}' tri {ti} references unknown chart_id {}",
                             ps.part_name, ca.chart_id
+                        )
+                    })?;
+                    if chart.material != sp.material_at(ti) {
+                        return Err(format!(
+                            "part '{}' tri {ti} has a chart material mismatch",
+                            ps.part_name
                         ));
                     }
                     let n_len = len3(ca.normal);
@@ -1396,6 +1402,7 @@ mod tests {
             parts: vec![Part {
                 name: "quad".into(),
                 material: 0,
+                face_materials: Vec::new(),
                 role: Role::Surface,
                 attachment: None,
                 mesh: quad.clone(),

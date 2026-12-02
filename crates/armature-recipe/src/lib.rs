@@ -267,6 +267,8 @@ pub enum Copies {
 pub struct Shape {
     pub kind: ShapeKind,
     pub copies: Option<Copies>,
+    pub tint: Option<Vec3>,
+    pub material_variant: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -594,7 +596,25 @@ fn parse_shape(v: &JsonValue, at: &str) -> Result<Shape, String> {
             kinds.join(", ")
         ));
     }
-    check_keys(o, &[present[0], "copies"], at)?;
+    check_keys(o, &[present[0], "copies", "tint", "material_variant"], at)?;
+    let tint = o
+        .get("tint")
+        .map(|v| vec3(v, &format!("{at}.tint")))
+        .transpose()?;
+    if tint.is_some_and(|c| c.iter().any(|f| !(0.0..=1.0).contains(f))) {
+        return Err(format!(
+            "{at}.tint: expected linear RGB multipliers in 0..=1"
+        ));
+    }
+    let material_variant = o
+        .get("material_variant")
+        .map(|v| {
+            let at = format!("{at}.material_variant");
+            let name = string(v, &at)?;
+            identifier(&name, &at)?;
+            Ok::<_, String>(name)
+        })
+        .transpose()?;
     let at_k = format!("{at}.{}", present[0]);
     let b = obj(&o[present[0]], &at_k)?;
     let at = at_k.as_str();
@@ -983,7 +1003,12 @@ fn parse_shape(v: &JsonValue, at: &str) -> Result<Shape, String> {
             }
         }
     };
-    Ok(Shape { kind, copies })
+    Ok(Shape {
+        kind,
+        copies,
+        tint,
+        material_variant,
+    })
 }
 
 fn parse_detail(v: Option<&JsonValue>, which: &str) -> Result<BTreeMap<String, usize>, String> {
@@ -1870,11 +1895,82 @@ impl Recipe {
         })
     }
 
+    fn shape_material_name(&self, part: &PartSpec, shape: &Shape) -> Option<String> {
+        let base = &self.materials[part.material].name;
+        if let Some(name) = &shape.material_variant {
+            Some(format!("{base}--variant-{name}"))
+        } else {
+            shape.tint.map(|tint| {
+                let [r, g, b] = tint.map(|v| if v == 0.0 { 0 } else { v.to_bits() });
+                format!("{base}--tint-{r:08x}{g:08x}{b:08x}")
+            })
+        }
+    }
+
+    fn scene_materials(&self) -> Result<(Vec<Material>, BTreeMap<String, usize>), String> {
+        let mut definitions = BTreeMap::new();
+        let mut references = BTreeSet::new();
+        let base_names: BTreeSet<_> = self.materials.iter().map(|m| m.name.as_str()).collect();
+        for part in &self.parts {
+            for shape in &part.shapes {
+                let Some(name) = self.shape_material_name(part, shape) else {
+                    continue;
+                };
+                if part.role != Role::Surface {
+                    return Err(format!(
+                        "part '{}': shape tints require a surface part",
+                        part.name
+                    ));
+                }
+                identifier(&name, "generated material variant ID")?;
+                if base_names.contains(name.as_str()) {
+                    return Err(format!(
+                        "material variant '{name}' conflicts with a declared material"
+                    ));
+                }
+                if let Some(tint) = shape.tint {
+                    let def = (part.material, tint);
+                    if definitions
+                        .insert(name.clone(), def)
+                        .is_some_and(|previous| previous != def)
+                    {
+                        return Err(format!("material variant '{name}' has conflicting tints"));
+                    }
+                } else {
+                    references.insert(name);
+                }
+            }
+        }
+        for name in references {
+            if !definitions.contains_key(&name) {
+                return Err(format!("material variant '{name}' has no tint definition"));
+            }
+        }
+        let mut materials = self.materials.clone();
+        let mut indices = BTreeMap::new();
+        for (name, (base, tint)) in definitions {
+            let mut material = self.materials[base].clone();
+            material.name.clone_from(&name);
+            for (c, multiplier) in material.base_color.iter_mut().zip(tint) {
+                *c *= multiplier;
+            }
+            indices.insert(name, materials.len());
+            materials.push(material);
+        }
+        Ok((materials, indices))
+    }
+
     /// Build the scene at game (`master = false`) or master detail.
     pub fn build_scene(&self, master: bool) -> Result<Scene, String> {
+        let (materials, variants) = self.scene_materials()?;
         let mut parts = Vec::with_capacity(self.parts.len());
         for p in &self.parts {
             let mut meshes = Vec::new();
+            let mut face_materials = Vec::new();
+            let has_variant = p
+                .shapes
+                .iter()
+                .any(|s| s.tint.is_some() || s.material_variant.is_some());
             for (i, s) in p.shapes.iter().enumerate() {
                 if let ShapeKind::CameNetwork {
                     source: CameSource::Panels { parts: panes, .. },
@@ -1894,10 +1990,19 @@ impl Recipe {
                         return Err(format!("part '{}' shape {i}: a came network and its panes must share one rigid attachment", p.name));
                     }
                 }
-                meshes.extend(
-                    self.build_shape(s, &parts, master)
-                        .map_err(|e| format!("part '{}' shape {i}: {e}", p.name))?,
-                );
+                let built = self
+                    .build_shape(s, &parts, master)
+                    .map_err(|e| format!("part '{}' shape {i}: {e}", p.name))?;
+                if has_variant {
+                    let material = self
+                        .shape_material_name(p, s)
+                        .map_or(p.material, |name| variants[&name]);
+                    for mesh in &built {
+                        face_materials
+                            .resize(face_materials.len() + mesh.triangles.len(), material);
+                    }
+                }
+                meshes.extend(built);
             }
             let mesh = if meshes.len() == 1 {
                 meshes.pop().unwrap()
@@ -1907,15 +2012,13 @@ impl Recipe {
             parts.push(Part {
                 name: p.name.clone(),
                 material: p.material,
+                face_materials,
                 role: p.role,
                 attachment: Some(p.attachment.clone()),
                 mesh,
             });
         }
-        Ok(Scene {
-            materials: self.materials.clone(),
-            parts,
-        })
+        Ok(Scene { materials, parts })
     }
 
     pub fn sockets(&self) -> Vec<Socket> {
