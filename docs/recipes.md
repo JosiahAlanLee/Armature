@@ -295,3 +295,24 @@ bounded by the end spans. Use thinner sections or less lift for tight curvature.
 are rejected. Check clearance between distant spans when wrapping a strip tightly.
 
 See the hood and robe forms in [leaded_glass.json](../examples/recipes/leaded_glass.json).
+
+### Came network
+
+Use a `came_network` shape in a part with its own lead material. Two source forms are available:
+
+- `{"panels": ["wing"], "radius": 0.4, "normal": [1,0,0]}` reads the authored borders of all
+  panel shells in the named parts. Shared segments are emitted once, and a vertex on the
+  middle of a neighboring border splits that border for matching. Use `"include_boundary": true`
+  to also lead the perimeter. Pane bevels and chips do not move these authored centerlines.
+  The lead and panes must share a rigid attachment. For copied panels, give explicit edges.
+- `{"vertices": [[0,0,0],[4,0,0],[4,3,0]], "edges": [[0,1],[1,2]], "radius": 0.4}`
+  uses zero-based vertex indices, welds coincident points, and ignores repeated edges.
+
+`normal` (default `[0,0,1]`) defines the direction of the lead's thickness. The square profile
+extends one `radius` (0.001 to 64 map units) on either side of the centerline and to either side
+of the pane plane. It follows centerline depth across faceted panes. Junctions share cap
+vertices with their incident branches and open ends are sealed. Supply one connected graph
+with clear projected spacing, or split disconnected regions into separate shapes. Crossing
+or overlapping leadwork and radii that consume the distance between junctions are rejected.
+
+See [leaded_glass.json](../examples/recipes/leaded_glass.json).

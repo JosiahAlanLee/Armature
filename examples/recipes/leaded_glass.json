@@ -2,17 +2,23 @@
   "schema": "armature.recipe.v0.1",
   "name": "leaded_glass",
   "materials": [
-    {"name": "glass", "base_color": [0.35, 0.48, 0.62, 1], "metallic": 0.1, "roughness": 0.22}
+    {"name": "glass", "base_color": [0.35, 0.48, 0.62, 1], "metallic": 0.1, "roughness": 0.22},
+    {"name": "lead", "base_color": [0.055, 0.044, 0.038, 1], "metallic": 0.65, "roughness": 0.56}
   ],
   "parts": [
     {
       "name": "wing", "material": "glass", "attachment": "root",
       "shapes": [
-        {"panel_shell": {
-          "boundary": [[0,0,0],[0,0,16],[0,12,18],[0,8,8],[0,13,0]],
-          "thickness": 0.6, "bevel": 0.08, "relief": 0.55,
-          "midline": [[0,4,2],[0,4,15]], "chips": {"seed": 47, "depth": 0.25, "chance": 0.5}
-        }}
+        {"panel_shell": {"boundary": [[0, 0, 0], [0, 0, 16], [0, 7, 18], [0, 7, 7]], "thickness": 0.6, "bevel": 0.08, "relief": 0.55, "chips": {"seed": 47, "depth": 0.25, "chance": 0.5}}},
+        {"panel_shell": {"boundary": [[0, 7, 7], [0, 7, 18], [1, 14, 25], [2, 19, 21], [1, 15, 11]], "thickness": 0.6, "bevel": 0.08, "relief": -0.45}},
+        {"panel_shell": {"boundary": [[0, 0, 0], [0, 7, 7], [1, 15, 11], [2, 22, 10], [1, 17, 3], [0, 11, -6]], "thickness": 0.6, "bevel": 0.08, "relief": 0.7}},
+        {"panel_shell": {"boundary": [[1, 15, 11], [2, 19, 21], [4, 29, 31], [4, 26, 18], [2, 22, 10]], "thickness": 0.6, "bevel": 0.08, "relief": -0.38}}
+      ]
+    },
+    {
+      "name": "leadwork", "material": "lead", "attachment": "root",
+      "shapes": [
+        {"came_network": {"panels": ["wing"], "include_boundary": true, "normal": [1,0,0], "radius": 0.42}}
       ]
     },
     {

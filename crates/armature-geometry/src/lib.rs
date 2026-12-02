@@ -11,6 +11,7 @@
 //! - `helmet`: Wave 3 hollow Armored Djinn helmet, gorget, and interior `Role::ShaderProxy` (`W3-G6`)
 //! - `fixtures`: shared fixture registry for CLI and integration tests (`W3-G7`)
 
+pub mod came;
 pub mod cuirass;
 pub mod fixtures;
 pub mod growth;

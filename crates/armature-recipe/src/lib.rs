@@ -6,6 +6,7 @@
 //! recipe path anywhere it accepts a built-in fixture name. See `docs/recipes.md`.
 
 use armature_core::{Material, Mesh, Part, Role, Scene, Vec3};
+use armature_geometry::came::{came_network, panel_borders, CameGraph};
 use armature_geometry::loft::{loft_solid, Section3D};
 use armature_geometry::panel::{panel_shell, EdgeChips, PanelShell};
 use armature_geometry::socket::Socket;
@@ -174,8 +175,22 @@ pub struct SectionSpec {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum CameSource {
+    Explicit(CameGraph),
+    Panels {
+        parts: Vec<String>,
+        include_boundary: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum ShapeKind {
     PanelShell(PanelShell),
+    CameNetwork {
+        source: CameSource,
+        normal: Vec3,
+        radius: f32,
+    },
     GuidedStrip {
         spec: GuidedStrip,
         across: Count,
@@ -559,6 +574,7 @@ fn parse_shape(v: &JsonValue, at: &str) -> Result<Shape, String> {
     let o = obj(v, at)?;
     let kinds = [
         "panel_shell",
+        "came_network",
         "guided_strip",
         "lathe",
         "lathe_shell",
@@ -589,6 +605,58 @@ fn parse_shape(v: &JsonValue, at: &str) -> Result<Shape, String> {
     };
     let kind = match present[0] {
         "panel_shell" => ShapeKind::PanelShell(parse_panel_shell(b, at)?),
+        "came_network" => {
+            let source = if let Some(names) = b.get("panels") {
+                check_keys(b, &["panels", "include_boundary", "normal", "radius"], at)?;
+                let parts: Vec<_> = arr(names, at)?
+                    .iter()
+                    .map(|v| {
+                        let name = string(v, at)?;
+                        identifier(&name, at)?;
+                        Ok(name)
+                    })
+                    .collect::<Result<_, String>>()?;
+                if parts.is_empty() || parts.iter().collect::<BTreeSet<_>>().len() != parts.len() {
+                    return Err(format!("{at}: panels must list unique part names"));
+                }
+                CameSource::Panels {
+                    parts,
+                    include_boundary: b.get("include_boundary").map_or(Ok(false), |v| {
+                        v.as_bool()
+                            .map_err(|_| format!("{at}.include_boundary: expected a boolean"))
+                    })?,
+                }
+            } else {
+                check_keys(b, &["vertices", "edges", "normal", "radius"], at)?;
+                let vertices = point_list(req(b, "vertices", at)?, &format!("{at}.vertices"))?;
+                let edges = arr(req(b, "edges", at)?, at)?
+                    .iter()
+                    .map(|e| {
+                        let ends = arr(e, at)?;
+                        if ends.len() != 2 {
+                            return Err(format!("{at}.edges: each edge needs two vertex indices"));
+                        }
+                        let index = |end: &JsonValue| {
+                            let n = end
+                                .as_f64()
+                                .map_err(|_| format!("{at}.edges: expected an integer index"))?;
+                            if n >= 0.0 && n < vertices.len() as f64 && n.fract() == 0.0 {
+                                Ok(n as usize)
+                            } else {
+                                Err(format!("{at}.edges: expected a zero-based vertex index"))
+                            }
+                        };
+                        Ok([index(&ends[0])?, index(&ends[1])?])
+                    })
+                    .collect::<Result<_, String>>()?;
+                CameSource::Explicit(CameGraph { vertices, edges })
+            };
+            ShapeKind::CameNetwork {
+                source,
+                normal: b.get("normal").map_or(Ok([0., 0., 1.]), |v| vec3(v, at))?,
+                radius: num(req(b, "radius", at)?, at)?,
+            }
+        }
         "guided_strip" => {
             check_keys(
                 b,
@@ -1414,7 +1482,7 @@ impl Recipe {
         for p in &self.parts {
             for s in &p.shapes {
                 match &s.kind {
-                    ShapeKind::PanelShell(_) => {}
+                    ShapeKind::PanelShell(_) | ShapeKind::CameNetwork { .. } => {}
                     ShapeKind::GuidedStrip { across, .. } => note(across),
                     ShapeKind::Lathe {
                         stations,
@@ -1588,6 +1656,40 @@ impl Recipe {
     ) -> Result<Vec<Mesh>, String> {
         let mesh = match &shape.kind {
             ShapeKind::PanelShell(spec) => panel_shell(spec)?,
+            ShapeKind::CameNetwork {
+                source,
+                normal,
+                radius,
+            } => match source {
+                CameSource::Explicit(graph) => came_network(graph, *normal, *radius)?,
+                CameSource::Panels {
+                    parts,
+                    include_boundary,
+                } => {
+                    let mut boundaries = Vec::new();
+                    for name in parts {
+                        let part = self
+                            .parts
+                            .iter()
+                            .find(|p| p.name == *name)
+                            .ok_or_else(|| format!("unknown came panel part '{name}'"))?;
+                        let start = boundaries.len();
+                        for shape in &part.shapes {
+                            if let ShapeKind::PanelShell(spec) = &shape.kind {
+                                if shape.copies.is_some() {
+                                    return Err(format!("came panel part '{name}' uses copies; supply explicit edges"));
+                                }
+                                boundaries.push(spec.boundary.as_slice());
+                            }
+                        }
+                        if boundaries.len() == start {
+                            return Err(format!("came panel part '{name}' has no panel shells"));
+                        }
+                    }
+                    let graph = panel_borders(&boundaries, *include_boundary)?;
+                    came_network(&graph, *normal, *radius)?
+                }
+            },
             ShapeKind::GuidedStrip { spec, across } => {
                 let mut spec = spec.clone();
                 spec.across = self.count(across, master);
@@ -1774,6 +1876,24 @@ impl Recipe {
         for p in &self.parts {
             let mut meshes = Vec::new();
             for (i, s) in p.shapes.iter().enumerate() {
+                if let ShapeKind::CameNetwork {
+                    source: CameSource::Panels { parts: panes, .. },
+                    ..
+                } = &s.kind
+                {
+                    if self
+                        .parts
+                        .iter()
+                        .filter(|pane| panes.contains(&pane.name))
+                        .any(|pane| {
+                            pane.attachment != p.attachment
+                                || pane.span_to.is_some()
+                                || p.span_to.is_some()
+                        })
+                    {
+                        return Err(format!("part '{}' shape {i}: a came network and its panes must share one rigid attachment", p.name));
+                    }
+                }
                 meshes.extend(
                     self.build_shape(s, &parts, master)
                         .map_err(|e| format!("part '{}' shape {i}: {e}", p.name))?,
