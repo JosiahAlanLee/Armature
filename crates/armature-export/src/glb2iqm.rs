@@ -13,9 +13,18 @@ use animation::Animation;
 
 const MAX_ELEMENTS: usize = 16_000_000;
 
+/// Up axis of the GLB scene after authored node transforms.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GlbUp {
+    #[default]
+    Y,
+    Z,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct GlbIqmOptions {
     pub fps: f32,
+    pub up: GlbUp,
     /// Default: 1 for Armature map-unit GLBs, 32 for metre or unmarked GLBs.
     pub map_units_per_unit: Option<f32>,
 }
@@ -24,6 +33,7 @@ impl Default for GlbIqmOptions {
     fn default() -> Self {
         Self {
             fps: 24.0,
+            up: GlbUp::Y,
             map_units_per_unit: None,
         }
     }
@@ -211,20 +221,11 @@ impl Graph {
         locals: &[Trs],
         node: usize,
         stop: Option<usize>,
-        units: f32,
+        basis: Basis,
     ) -> Result<Trs, String> {
         let mut parent = self.nodes[node].parent;
         if parent == stop && self.nodes[node].matrix.is_none() {
-            let Trs {
-                t,
-                q: [x, y, z, w],
-                s: [sx, sy, sz],
-            } = locals[node];
-            return Ok(Trs {
-                t: point_basis(t, units),
-                q: [x, -z, y, w],
-                s: [sx, sz, sy],
-            });
+            return Ok(basis.trs(locals[node]));
         }
         let mut collapsed = self.local_matrix(locals, node)?;
         while parent != stop {
@@ -232,7 +233,7 @@ impl Graph {
             collapsed = self.local_matrix(locals, p)?.mul(&collapsed);
             parent = self.nodes[p].parent;
         }
-        Trs::from_matrix(matrix_basis(collapsed, units))
+        Trs::from_matrix(basis.matrix(collapsed))
     }
 
     fn worlds(&self, locals: &[Trs]) -> Result<Vec<Mat4>, String> {
@@ -246,30 +247,57 @@ impl Graph {
     }
 }
 
-fn point_basis(p: [f32; 3], units: f32) -> [f32; 3] {
-    pos_from_glb(p).map(|x| x * units)
+#[derive(Clone, Copy)]
+struct Basis {
+    up: GlbUp,
+    units: f32,
 }
 
-fn matrix_basis(m: Mat4, units: f32) -> Mat4 {
-    let [a, b, c, _, d, e, f, _, g, h, i, _, x, y, z, _] = m.0;
-    Mat4([
-        a,
-        -c,
-        b,
-        0.0,
-        -g,
-        i,
-        -h,
-        0.0,
-        d,
-        -f,
-        e,
-        0.0,
-        x * units,
-        -z * units,
-        y * units,
-        1.0,
-    ])
+impl Basis {
+    fn direction(self, v: [f32; 3]) -> [f32; 3] {
+        match self.up {
+            GlbUp::Y => pos_from_glb(v),
+            GlbUp::Z => v,
+        }
+    }
+
+    fn point(self, p: [f32; 3]) -> [f32; 3] {
+        self.direction(p).map(|x| x * self.units)
+    }
+
+    fn trs(self, mut t: Trs) -> Trs {
+        if self.up == GlbUp::Y {
+            let [x, y, z, w] = t.q;
+            t.q = [x, -z, y, w];
+            t.s.swap(1, 2);
+        }
+        t.t = self.point(t.t);
+        t
+    }
+
+    fn matrix(self, m: Mat4) -> Mat4 {
+        let [a, b, c, _, d, e, f, _, g, h, i, _, x, y, z, _] = m.0;
+        let [tx, ty, tz] = self.point([x, y, z]);
+        match self.up {
+            // Conjugate by the same rotation used for positions and normals.
+            GlbUp::Y => Mat4([
+                a, -c, b, 0.0, -g, i, -h, 0.0, d, -f, e, 0.0, tx, ty, tz, 1.0,
+            ]),
+            GlbUp::Z => {
+                let mut scaled = m;
+                scaled.0[12..15].copy_from_slice(&[tx, ty, tz]);
+                scaled
+            }
+        }
+    }
+
+    fn source_extents(self, [x, y, z]: [f64; 3]) -> [f64; 3] {
+        match self.up {
+            GlbUp::Y => [x, z, y],
+            GlbUp::Z => [x, y, z],
+        }
+        .map(|span| span / f64::from(self.units))
+    }
 }
 
 struct SourceJoint {
@@ -282,7 +310,7 @@ fn append_skin(
     graph: &Graph,
     skin_index: usize,
     prefix: bool,
-    units: f32,
+    basis: Basis,
     joints: &mut Vec<Joint>,
     sources: &mut Vec<SourceJoint>,
 ) -> Result<Vec<u32>, String> {
@@ -313,7 +341,7 @@ fn append_skin(
     }
     let joint_worlds = matrices
         .iter()
-        .map(|m| inverse(matrix_basis(*m, units)))
+        .map(|m| inverse(basis.matrix(*m)))
         .collect::<Result<Vec<_>, _>>()?;
     let id_to_slot: BTreeMap<_, _> = ids
         .iter()
@@ -450,7 +478,7 @@ fn material_skin(
 
 struct Geometry<'a> {
     glb: &'a Glb<'a>,
-    units: f32,
+    basis: Basis,
     expanded: usize,
     meshes: Meshes,
     warnings: BTreeSet<String>,
@@ -588,8 +616,8 @@ impl Geometry<'_> {
         };
         let vertices = (0..nv)
             .map(|i| Vertex {
-                pos: point_basis(positions[i], self.units),
-                normal: pos_from_glb(normals[i]),
+                pos: self.basis.point(positions[i]),
+                normal: self.basis.direction(normals[i]),
                 uv: uv[i],
                 joints: joints[i],
                 weights: weights[i],
@@ -641,6 +669,10 @@ pub fn convert_glb_to_iqm_clip(
     if !units.is_finite() || units <= 0.0 {
         return Err("GLB unit multiplier must be finite and positive".into());
     }
+    let basis = Basis {
+        up: options.up,
+        units,
+    };
     let graph = Graph::load(&glb)?;
     let used_skins: BTreeSet<_> = graph
         .nodes
@@ -659,7 +691,7 @@ pub fn convert_glb_to_iqm_clip(
                 &graph,
                 skin,
                 used_skins.len() > 1,
-                units,
+                basis,
                 &mut joints,
                 &mut sources,
             )?,
@@ -667,7 +699,7 @@ pub fn convert_glb_to_iqm_clip(
     }
     let mut geometry = Geometry {
         glb: &glb,
-        units,
+        basis,
         expanded: 0,
         meshes: Meshes::new(),
         warnings: BTreeSet::new(),
@@ -728,7 +760,7 @@ pub fn convert_glb_to_iqm_clip(
         .zip(&sources)
         .zip(iqm::bind_inverses(&joints)?)
     {
-        let expected = matrix_basis(source.inverse_bind, units);
+        let expected = basis.matrix(source.inverse_bind);
         if actual
             .0
             .into_iter()
@@ -807,7 +839,7 @@ pub fn convert_glb_to_iqm_clip(
                 .zip(&sources)
                 .map(|(j, source)| {
                     let parent = j.parent.map(|p| sources[p].node);
-                    graph.local_pose(&locals, source.node, parent, units)
+                    graph.local_pose(&locals, source.node, parent, basis)
                 })
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| format!("GLB animation '{}' sample {f}: {e}", a.name))?;
@@ -824,11 +856,24 @@ pub fn convert_glb_to_iqm_clip(
         let world = source_world(&anims[clip], frame)?;
         Ok(sources
             .iter()
-            .map(|s| matrix_basis(world[s.node].mul(&s.inverse_bind), units))
+            .map(|s| basis.matrix(world[s.node].mul(&s.inverse_bind)))
             .collect())
     })?;
     exported.warnings.extend(geometry.warnings);
-    let height = exported.height_units();
+    let extent = std::array::from_fn(|i| {
+        f64::from(exported.bounds[1][i]) - f64::from(exported.bounds[0][i])
+    });
+    let [x, y, height] = extent;
+    if height < 0.5 * x.max(y) {
+        let [sx, sy, sz] = basis.source_extents(extent);
+        let mut warning = format!(
+            "converted model may be lying down (IQM extents X={x:.4}, Y={y:.4}, Z={height:.4} map units). Source-axis extents after node transforms: X={sx:.4}, Y={sy:.4}, Z={sz:.4} source units"
+        );
+        if options.up == GlbUp::Y {
+            warning.push_str("; try --up z if the source scene is already Z-up");
+        }
+        exported.warnings.push(warning);
+    }
     let units_per_metre = f64::from(crate::MAP_UNITS_PER_METRE);
     if !(8.0..=2000.0).contains(&height) {
         exported.warnings.push(format!(
@@ -923,6 +968,57 @@ mod tests {
             out.extend(bin);
             out
         }
+    }
+
+    #[test]
+    fn z_up_source_stays_upright_with_scale_and_skin_animation() {
+        let mut b = Fixture::default();
+        let pos = b.floats("VEC3", &[[0.0; 3], [6.0, 0.0, 0.0], [0.0, 5.0, 96.0]]);
+        let normals = b.floats("VEC3", &[[0.0, 1.0, 0.0]; 3]);
+        let joints = b.accessor("VEC4", 5121, 3, &[0; 12], false);
+        let weights = b.floats("VEC4", &[[1.0, 0.0, 0.0, 0.0]; 3]);
+        let mut inverse_bind = Mat4::IDENTITY;
+        inverse_bind.0[12..15].copy_from_slice(&[-1.0, -2.0, -3.0]);
+        let bind = b.floats("MAT4", &[inverse_bind.0]);
+        let times = b.floats("SCALAR", &[[0.0], [1.0]]);
+        let motion = b.floats("VEC3", &[[0.0; 3], [0.0, 0.0, 16.0]]);
+        let data = b.finish(&format!(
+            r#""scenes":[{{"nodes":[0,2]}}],
+            "nodes":[{{"translation":[1,2,3],"children":[1]}},{{"name":"joint"}},{{"mesh":0,"skin":0}}],
+            "skins":[{{"joints":[1],"inverseBindMatrices":{bind}}}],
+            "meshes":[{{"primitives":[{{"attributes":{{"POSITION":{pos},"NORMAL":{normals},"JOINTS_0":{joints},"WEIGHTS_0":{weights}}}}}]}}],
+            "animations":[{{"name":"RISE","samplers":[{{"input":{times},"output":{motion}}}],
+                "channels":[{{"sampler":0,"target":{{"node":1,"path":"translation"}}}}]}}]"#
+        ));
+        let mut options = GlbIqmOptions {
+            fps: 1.0,
+            map_units_per_unit: Some(2.0),
+            ..GlbIqmOptions::default()
+        };
+        let default = convert_glb_to_iqm(&data, options).unwrap();
+        assert_eq!(default.bounds, [[0.0, -224.0, 0.0], [12.0, 0.0, 10.0]]);
+        assert!(default.warnings.iter().any(|w| w
+            .contains("X=6.0000, Y=5.0000, Z=112.0000 source units")
+            && w.contains("--up z")));
+        options.up = GlbUp::Z;
+        let upright = convert_glb_to_iqm(&data, options).unwrap();
+        assert_eq!(upright.bounds, [[0.0; 3], [12.0, 10.0, 224.0]]);
+        assert!(!upright.warnings.iter().any(|w| w.contains("lying down")));
+        let rb = read_iqm(&upright.bytes).unwrap();
+        assert_eq!(rb.posed_positions(0).unwrap()[2], [0.0, 10.0, 192.0]);
+        assert_eq!(rb.posed_positions(1).unwrap()[2], [0.0, 10.0, 224.0]);
+        assert_eq!(upright.clips[0].max_error_units, 0.0);
+
+        // Read the loader-facing FLOATx3 normal for the first vertex.
+        let normal = |bytes: &[u8]| {
+            let field =
+                |offset| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+            let vao = field(52);
+            let normal_offset = field(vao + 2 * 20 + 16);
+            std::array::from_fn::<_, 3, _>(|i| f32::from_bits(field(normal_offset + i * 4) as u32))
+        };
+        assert_eq!(normal(&default.bytes), [0.0, 0.0, 1.0]);
+        assert_eq!(normal(&upright.bytes), [0.0, 1.0, 0.0]);
     }
 
     #[test]

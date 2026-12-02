@@ -42,6 +42,7 @@ armature rig recipe.json out/rig
 armature animate recipe.json out/native.iqm --rig out/rig --format iqm
 armature glb2iqm input.glb out/converted.iqm --fps 24
 armature glb2iqm input.glb --list
+armature glb2iqm z-up.glb out/z-up.iqm --up z
 armature glb2iqm input.glb out/walk.iqm --clip WALK
 ```
 
@@ -52,8 +53,11 @@ meshes store the atlas UVs and reference `base_color.png` by default. Use
 `--atlas-skin <filename>` when packaging the atlas under another name. Place
 the referenced skins where the engine can resolve them.
 
-`glb2iqm` reads the default GLB scene and converts `[x, y, z]` to `[x, -z, y]`.
-It uses Armature's declared map-unit scale when present, otherwise 32 units per
+`glb2iqm` reads the default GLB scene. The default `--up y` converts
+`[x, y, z]` to `[x, -z, y]`. With `--up z`, the source axes pass through
+and unit scaling still applies. Authored node transforms apply in both modes.
+When Z is less than half the largest horizontal extent, the converter warns
+and reports the posed scene extents in the source axes. It uses Armature's declared map-unit scale when present, otherwise 32 units per
 metre. Set `--map-units-per-unit` to override the multiplier for a particular
 asset, including `--map-units-per-unit 1` for an unmarked GLB authored in map
 units. The CLI prints the Z span across the exported poses in map units and

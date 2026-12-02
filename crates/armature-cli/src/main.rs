@@ -48,7 +48,7 @@ Usage (<fixture> is a built-in fixture name or a path to a recipe .json; see doc
   armature reproject <fixture> <out_dir> --uv <uv_dir> [--bake <bake_dir>] [--candidates <candidates.json> | --procedural | --emit-oracle <dir>] [--max-memory-mib <mib>]
   armature rig <fixture> <out_dir> [--max-memory-mib <mib>]
   armature validate-rig <fixture> --rig <rig_dir> [--master] [--max-memory-mib <mib>]
-  armature glb2iqm <input.glb> [<output.iqm> | --list] [--clip <name>] [--fps <fps>] [--map-units-per-unit <n>]
+  armature glb2iqm <input.glb> [<output.iqm> | --list] [--clip <name>] [--fps <fps>] [--map-units-per-unit <n>] [--up y|z]
   armature animate <fixture> <output.glb|output.iqm> [--format glb|iqm] [--atlas-skin <filename>] [--rig <rig_dir>] [--surface <surface_dir>] [--master] [--surfaces-only] [--metres | --unit-scale <map_units_per_unit>] [--max-memory-mib <mib>]
   armature pose <fixture> <out_dir> --rig <rig_dir> --clip <CLIP> (--frame <n> | --time <sec>) [--surface <surface_dir>] [--size <px>] [--include-shader-proxies] [--max-memory-mib <mib>]
   armature check-motion <fixture> <out_dir> --rig <rig_dir> [--size <px>] [--max-memory-mib <mib>]
@@ -1484,8 +1484,8 @@ fn print_iqm_height(result: &armature_export::iqm::IqmExport) {
 }
 
 fn parse_and_run_glb2iqm(tail: &[String]) -> Result<(), String> {
-    use armature_export::glb2iqm::{convert_glb_to_iqm_clip, GlbIqmOptions};
-    let usage = "usage: armature glb2iqm <input.glb> [<output.iqm> | --list] [--clip <name>] [--fps <fps>] [--map-units-per-unit <n>]";
+    use armature_export::glb2iqm::{convert_glb_to_iqm_clip, GlbIqmOptions, GlbUp};
+    let usage = "usage: armature glb2iqm <input.glb> [<output.iqm> | --list] [--clip <name>] [--fps <fps>] [--map-units-per-unit <n>] [--up y|z]";
     let (source, opts) = tail.split_first().ok_or(usage)?;
     let mut opts = opts.iter().peekable();
     let mut out = opts
@@ -1507,6 +1507,13 @@ fn parse_and_run_glb2iqm(tail: &[String]) -> Result<(), String> {
             "--map-units-per-unit" => {
                 options.map_units_per_unit =
                     Some(value.parse().map_err(|_| "invalid --map-units-per-unit")?);
+            }
+            "--up" => {
+                options.up = match value.as_str() {
+                    "y" => GlbUp::Y,
+                    "z" => GlbUp::Z,
+                    _ => return Err(format!("invalid --up value '{value}', expected y or z")),
+                };
             }
             "--clip" => clip = Some(value.as_str()),
             "--out" if out.is_none() => out = Some(PathBuf::from(value)),
