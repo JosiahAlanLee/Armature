@@ -17,6 +17,8 @@ pub enum Role { Surface, ShaderProxy }
 pub struct Material {
     pub name: String,
     pub base_color: [f32; 4],
+    /// Linear, surface-local emissive RGB. Zero leaves ordinary PBR shading unchanged.
+    pub emissive: [f32; 3],
     pub metallic: f32,
     pub roughness: f32,
 }
@@ -97,7 +99,7 @@ impl Scene {
         let mut names = BTreeSet::new();
         for m in &self.materials {
             if !identifier(&m.name) || !names.insert(m.name.as_str()) ||
-               !m.base_color.iter().chain([&m.metallic,&m.roughness]).all(|v| v.is_finite() && (0.0..=1.0).contains(v)) {
+               !m.base_color.iter().chain(m.emissive.iter()).chain([&m.metallic,&m.roughness]).all(|v| v.is_finite() && (0.0..=1.0).contains(v)) {
                 return Err(format!("invalid or duplicate material: {}", m.name));
             }
         }
@@ -134,7 +136,7 @@ mod tests {
     use super::*;
     #[test]
     fn rejects_bad_index_and_budget() {
-        let mut s = Scene { materials: vec![Material { name:"iron".into(),base_color:[1.;4],metallic:0.,roughness:1. }],
+        let mut s = Scene { materials: vec![Material { name:"iron".into(),base_color:[1.;4],emissive:[0.;3],metallic:0.,roughness:1. }],
             parts: vec![Part {name:"test".into(), material:0, role:Role::Surface, attachment:None,
                 mesh:Mesh {positions:vec![[0.,0.,0.],[1.,0.,0.],[0.,1.,0.]],triangles:vec![[0,1,2]]}}] };
         assert!(s.validate(Limits::default()).is_ok());

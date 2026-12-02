@@ -1282,11 +1282,17 @@ fn build_conditioning_manifest(
             } else {
                 String::new()
             };
+            let emissive = if m.emissive == [0.0; 3] {
+                String::new()
+            } else {
+                let [r, g, b] = m.emissive;
+                format!(r#","emissive_linear":[{r:.6},{g:.6},{b:.6}]"#)
+            };
             format!(
                 concat!(
                     r#"{{"id":{id},"index":{idx},"name":"{name}","#,
                     r#""base_color_linear":[{r:.6},{g:.6},{b:.6},{a:.6}],"#,
-                    r#""metallic":{met:.6},"roughness":{rough:.6}{pal}}}"#
+                    r#""metallic":{met:.6},"roughness":{rough:.6}{emissive}{pal}}}"#
                 ),
                 id = id,
                 idx = idx,
@@ -1298,6 +1304,7 @@ fn build_conditioning_manifest(
                 met = m.metallic,
                 rough = m.roughness,
                 pal = pal_fields,
+                emissive = emissive,
             )
         })
         .collect();

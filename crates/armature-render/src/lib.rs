@@ -906,7 +906,12 @@ fn linear_to_srgb_u8(x: f32) -> u8 {
     (s.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
 }
 
-fn shade_flat_rgba(base_color: [f32; 4], normal: Vec3, camera: &Camera) -> [u8; 4] {
+fn shade_flat_rgba(
+    base_color: [f32; 4],
+    emissive: [f32; 3],
+    normal: Vec3,
+    camera: &Camera,
+) -> [u8; 4] {
     let key_raw = [
         0.35 * camera.right[0] + 0.55 * camera.up[0] + 0.75 * camera.toward_camera[0],
         0.35 * camera.right[1] + 0.55 * camera.up[1] + 0.75 * camera.toward_camera[1],
@@ -917,9 +922,9 @@ fn shade_flat_rgba(base_color: [f32; 4], normal: Vec3, camera: &Camera) -> [u8; 
     let hemi = 0.5 * dot(normal, camera.up) + 0.5;
     let irradiance = 0.22 + 0.68 * ndotl + 0.14 * hemi;
     [
-        linear_to_srgb_u8(base_color[0] * irradiance),
-        linear_to_srgb_u8(base_color[1] * irradiance),
-        linear_to_srgb_u8(base_color[2] * irradiance),
+        linear_to_srgb_u8(base_color[0] * irradiance + emissive[0]),
+        linear_to_srgb_u8(base_color[1] * irradiance + emissive[1]),
+        linear_to_srgb_u8(base_color[2] * irradiance + emissive[2]),
         (base_color[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
     ]
 }
@@ -1023,7 +1028,7 @@ fn render_view_internal(
             .ok()
             .and_then(|i| i.checked_add(1))
             .ok_or("part ID overflow")?;
-        let base_color = scene.materials[part.material].base_color;
+        let material = &scene.materials[part.material];
         let positions = &part.mesh.positions;
 
         for tri in &part.mesh.triangles {
@@ -1058,7 +1063,7 @@ fn render_view_internal(
                 unit_n = renorm;
             }
             let flat_rgba = if options.flat_color {
-                shade_flat_rgba(base_color, shade_n, camera)
+                shade_flat_rgba(material.base_color, material.emissive, shade_n, camera)
             } else {
                 [0; 4]
             };
@@ -1230,18 +1235,21 @@ mod tests {
             Material {
                 name: "mat_1".into(),
                 base_color: [0.8, 0.2, 0.1, 1.0],
+                emissive: [0.0; 3],
                 metallic: 0.5,
                 roughness: 0.4,
             },
             Material {
                 name: "mat_2".into(),
                 base_color: [0.1, 0.7, 0.3, 1.0],
+                emissive: [0.0; 3],
                 metallic: 0.1,
                 roughness: 0.6,
             },
             Material {
                 name: "mat_3".into(),
                 base_color: [0.1, 0.2, 0.9, 1.0],
+                emissive: [0.0; 3],
                 metallic: 0.2,
                 roughness: 0.3,
             },
@@ -1268,6 +1276,7 @@ mod tests {
             .map(|i| Material {
                 name: format!("face_mat_{i}"),
                 base_color: [0.15 * (i as f32 + 1.0), 0.3, 0.5, 1.0],
+                emissive: [0.0; 3],
                 metallic: 0.2,
                 roughness: 0.5,
             })

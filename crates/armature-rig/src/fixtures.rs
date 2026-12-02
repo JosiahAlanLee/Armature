@@ -399,6 +399,7 @@ pub fn build_deformable_limb_bundle(
         materials: vec![Material {
             name: "sleeve_alloy".into(),
             base_color: [0.58, 0.44, 0.28, 1.0],
+            emissive: [0.0; 3],
             metallic: 0.65,
             roughness: 0.42,
         }],

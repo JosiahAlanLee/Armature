@@ -67,6 +67,11 @@ use both.
 ```
 
 `base_color` is linear RGB or RGBA in `0..1`; `metallic` defaults to 0 and `roughness` to 0.8.
+Optional `emissive` is linear RGB in `0..1` and defaults to `[0, 0, 0]`.
+Armature adds this term to condition and pose previews and writes it as glTF
+`emissiveFactor` for static and animated exports. It remains separate from
+the shared surface atlas. This is a material channel with no bloom, light
+sources, transparency, or proxy geometry.
 
 The procedural texture fallback (`reproject --procedural`, and texels no candidate view covers)
 picks a pattern from words in the material name:

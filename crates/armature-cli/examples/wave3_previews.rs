@@ -224,12 +224,14 @@ fn main() -> Result<(), String> {
             Material {
                 name: "bronze".into(),
                 base_color: [0.36, 0.19, 0.08, 1.0],
+                emissive: [0.0; 3],
                 metallic: 0.82,
                 roughness: 0.42,
             },
             Material {
                 name: "ceramic".into(),
                 base_color: [0.04, 0.27, 0.28, 1.0],
+                emissive: [0.0; 3],
                 metallic: 0.14,
                 roughness: 0.30,
             },

@@ -6,11 +6,36 @@
 //!   `bufferViews`, `CLAMP_TO_EDGE` atlas sampler, unit PBR factors (`[1,1,1,1]`), and stable
 //!   `Role::ShaderProxy` fire-frame coordinates & `TEXCOORD_0` UVs.
 
-use armature_core::{Limits, Role, Scene};
+use armature_core::{Limits, Material, Role, Scene};
 use armature_surface::{to_glb_vec3, SurfaceLimits, SurfaceMeshSet};
 
 fn v3(v: [f32; 3]) -> String {
     format!("[{},{},{}]", v[0], v[1], v[2])
+}
+fn emissive_json(m: &Material) -> String {
+    if m.emissive == [0.0; 3] {
+        String::new()
+    } else {
+        format!(r#","emissiveFactor":{}"#, v3(m.emissive))
+    }
+}
+
+fn flat_material_json(m: &Material) -> String {
+    let [r, g, b, a] = m.base_color;
+    let alpha = if a < 1.0 { "BLEND" } else { "OPAQUE" };
+    let emissive = emissive_json(m);
+    format!(
+        r#"{{"name":"{}","pbrMetallicRoughness":{{"baseColorFactor":[{r},{g},{b},{a}],"metallicFactor":{},"roughnessFactor":{}}},"alphaMode":"{alpha}"{emissive}}}"#,
+        m.name, m.metallic, m.roughness
+    )
+}
+
+fn atlas_material_json(m: &Material) -> String {
+    let emissive = emissive_json(m);
+    format!(
+        r#"{{"name":"{}","pbrMetallicRoughness":{{"baseColorFactor":[1,1,1,1],"baseColorTexture":{{"index":0}},"metallicFactor":1,"roughnessFactor":1,"metallicRoughnessTexture":{{"index":2}}}},"normalTexture":{{"index":1,"scale":1}},"occlusionTexture":{{"index":2,"strength":1}},"alphaMode":"OPAQUE"{emissive}}}"#,
+        m.name
+    )
 }
 fn v4(v: [f32; 4]) -> String {
     format!("[{},{},{},{}]", v[0], v[1], v[2], v[3])
@@ -164,20 +189,7 @@ pub fn glb(scene: &Scene, limits: Limits) -> Result<Vec<u8>, String> {
     let mut bin = Vec::new();
     let (mut views, mut accessors, mut meshes, mut nodes) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let materials: Vec<_> = scene
-        .materials
-        .iter()
-        .map(|m| {
-            let [r, g, b, a] = m.base_color;
-            format!(
-                r#"{{"name":"{}","pbrMetallicRoughness":{{"baseColorFactor":[{r},{g},{b},{a}],"metallicFactor":{},"roughnessFactor":{}}},"alphaMode":"{}"}}"#,
-                m.name,
-                m.metallic,
-                m.roughness,
-                if a < 1. { "BLEND" } else { "OPAQUE" }
-            )
-        })
-        .collect();
+    let materials: Vec<_> = scene.materials.iter().map(flat_material_json).collect();
     for p in &scene.parts {
         let idx = views.len();
         let offset = bin.len();
@@ -624,21 +636,11 @@ pub fn glb_textured(
         .enumerate()
         .map(|(mi, m)| {
             if mat_used_by_proxy[mi] {
-                let [r, g, b, a] = m.base_color;
-                format!(
-                    r#"{{"name":"{}","pbrMetallicRoughness":{{"baseColorFactor":[{r},{g},{b},{a}],"metallicFactor":{},"roughnessFactor":{}}},"alphaMode":"{}"}}"#,
-                    m.name,
-                    m.metallic,
-                    m.roughness,
-                    if a < 1.0 { "BLEND" } else { "OPAQUE" }
-                )
+                flat_material_json(m)
             } else {
                 // Textured surface material sharing the unified BaseColor (tex 0), Normal (tex 1), and ORM (tex 2):
                 // Factors set to 1.0 so PBR values from the atlas are never double-multiplied!
-                format!(
-                    r#"{{"name":"{}","pbrMetallicRoughness":{{"baseColorFactor":[1,1,1,1],"baseColorTexture":{{"index":0}},"metallicFactor":1,"roughnessFactor":1,"metallicRoughnessTexture":{{"index":2}}}},"normalTexture":{{"index":1,"scale":1}},"occlusionTexture":{{"index":2,"strength":1}},"alphaMode":"OPAQUE"}}"#,
-                    m.name
-                )
+                atlas_material_json(m)
             }
         })
         .collect();
@@ -1424,19 +1426,9 @@ pub fn glb_animated(
             .enumerate()
             .map(|(mi, m)| {
                 if mat_used_by_proxy[mi] {
-                    let [r, g, b, a] = m.base_color;
-                    format!(
-                        r#"{{"name":"{}","pbrMetallicRoughness":{{"baseColorFactor":[{r},{g},{b},{a}],"metallicFactor":{},"roughnessFactor":{}}},"alphaMode":"{}"}}"#,
-                        m.name,
-                        m.metallic,
-                        m.roughness,
-                        if a < 1.0 { "BLEND" } else { "OPAQUE" }
-                    )
+                    flat_material_json(m)
                 } else {
-                    format!(
-                        r#"{{"name":"{}","pbrMetallicRoughness":{{"baseColorFactor":[1,1,1,1],"baseColorTexture":{{"index":0}},"metallicFactor":1,"roughnessFactor":1,"metallicRoughnessTexture":{{"index":2}}}},"normalTexture":{{"index":1,"scale":1}},"occlusionTexture":{{"index":2,"strength":1}},"alphaMode":"OPAQUE"}}"#,
-                        m.name
-                    )
+                    atlas_material_json(m)
                 }
             })
             .collect();
@@ -1448,20 +1440,7 @@ pub fn glb_animated(
             mats,
         )
     } else {
-        let mats: Vec<String> = scene
-            .materials
-            .iter()
-            .map(|m| {
-                let [r, g, b, a] = m.base_color;
-                format!(
-                    r#"{{"name":"{}","pbrMetallicRoughness":{{"baseColorFactor":[{r},{g},{b},{a}],"metallicFactor":{},"roughnessFactor":{}}},"alphaMode":"{}"}}"#,
-                    m.name,
-                    m.metallic,
-                    m.roughness,
-                    if a < 1.0 { "BLEND" } else { "OPAQUE" }
-                )
-            })
-            .collect();
+        let mats: Vec<String> = scene.materials.iter().map(flat_material_json).collect();
         (String::new(), mats)
     };
     pad4(&mut bin);
@@ -1873,6 +1852,7 @@ mod tests {
             materials: vec![Material {
                 name: "m".into(),
                 base_color: [1.; 4],
+                emissive: [0.0; 3],
                 metallic: 0.,
                 roughness: 1.,
             }],

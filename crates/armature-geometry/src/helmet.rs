@@ -73,24 +73,28 @@ pub fn helmet(master: bool) -> Result<Scene, String> {
         Material {
             name: "bronze".into(),
             base_color: [0.36, 0.19, 0.08, 1.0],
+            emissive: [0.0; 3],
             metallic: 0.82,
             roughness: 0.42,
         },
         Material {
             name: "ceramic".into(),
             base_color: [0.04, 0.27, 0.28, 1.0],
+            emissive: [0.0; 3],
             metallic: 0.14,
             roughness: 0.30,
         },
         Material {
             name: "cobalt".into(),
             base_color: [0.025, 0.045, 0.13, 1.0],
+            emissive: [0.0; 3],
             metallic: 0.12,
             roughness: 0.34,
         },
         Material {
             name: "void_proxy".into(),
             base_color: [0.08, 0.55, 0.62, 0.35],
+            emissive: [0.0; 3],
             metallic: 0.0,
             roughness: 0.85,
         },
