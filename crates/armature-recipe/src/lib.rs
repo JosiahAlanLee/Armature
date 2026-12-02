@@ -11,11 +11,15 @@ use armature_geometry::socket::Socket;
 use armature_geometry::sweep::{
     profile_beveled_rect, profile_rect, profile_rounded_rect, sweep_capped, sweep_closed_loop,
 };
-use armature_geometry::{lathe_shell, lathe_solid, merge_meshes, profile_circle, profile_ellipse};
+use armature_geometry::{
+    fascicle_bundle, lathe_shell, lathe_solid, merge_meshes, profile_circle, profile_ellipse,
+    surface_scatter, FascicleSpec, ScatterMotif, SurfaceScatterSpec,
+};
 use armature_rig::{
-    enforce_quat_track_sign_continuity, quat_from_axis_angle, AnimationSet, ClipDef, ClipEvent,
-    JointChannel, JointDef, JointLimitsDeg, Quat, RigLimits, RigSpec, ScalePolicy, SceneBindings,
-    ValidatedRig, ANIMATION_SCHEMA_V01, RIG_SCHEMA_V01,
+    enforce_quat_track_sign_continuity, quat_from_axis_angle, AnimationSet, BindingMode, ClipDef,
+    ClipEvent, JointChannel, JointDef, JointLimitsDeg, PartBinding, Quat, RigLimits, RigSpec,
+    ScalePolicy, SceneBindings, ValidatedRig, VertexWeights, ANIMATION_SCHEMA_V01,
+    BINDINGS_SCHEMA_V01, RIG_SCHEMA_V01,
 };
 use armature_surface::json::{parse_json_bounded, JsonValue};
 use armature_surface::{scene_connectivity_fingerprint, scene_surface_fingerprint};
@@ -197,6 +201,30 @@ pub enum ShapeKind {
         roll_deg: f32,
         closed: bool,
     },
+    FascicleBundle {
+        origin: Vec3,
+        insertion: Vec3,
+        via: Vec<Vec3>,
+        radius: f32,
+        belly_bulge: f32,
+        sag: f32,
+        strands: usize,
+        twist_turns: f32,
+        steps: Count,
+        segments: Count,
+        up: Vec3,
+    },
+    SurfaceScatter {
+        on_parts: Vec<String>,
+        seed: u64,
+        count: usize,
+        min_spacing: f32,
+        min_normal_up: f32,
+        bounds: Option<[Vec3; 2]>,
+        growth_up: Vec3,
+        segments: Count,
+        motif: ScatterMotif,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -225,6 +253,10 @@ pub struct PartSpec {
     pub material: usize,
     pub role: Role,
     pub attachment: String,
+    /// Optional insertion joint for 2-bone Hermite LBS spanning musculature/cords (`Wave 6`).
+    pub span_to: Option<String>,
+    /// Optional world-space `[origin_anchor, insertion_anchor]` overriding joint pivots for weight ramp.
+    pub span_anchors: Option<[Vec3; 2]>,
     pub shapes: Vec<Shape>,
 }
 
@@ -413,9 +445,62 @@ fn default_up(axis: Vec3) -> Vec3 {
     }
 }
 
+fn parse_u64_seed(v: &JsonValue, at: &str) -> Result<u64, String> {
+    let x = v
+        .as_f64()
+        .map_err(|_| format!("{at}: expected a non-negative integer seed"))?;
+    if !x.is_finite() || x.fract() != 0.0 || !(0.0..=9_007_199_254_740_991.0).contains(&x) {
+        return Err(format!(
+            "{at}: seed must be an exact integer in 0..=9007199254740991"
+        ));
+    }
+    Ok(x as u64)
+}
+
+fn parse_scatter_motif(v: &JsonValue, at: &str) -> Result<ScatterMotif, String> {
+    let o = obj(v, at)?;
+    if let Some(ps) = o.get("polypore_shelf") {
+        check_keys(o, &["polypore_shelf"], at)?;
+        let at = format!("{at}.polypore_shelf");
+        let po = obj(ps, &at)?;
+        check_keys(po, &["width", "reach", "thickness"], &at)?;
+        return Ok(ScatterMotif::PolyporeShelf {
+            width: pair(req(po, "width", &at)?, &format!("{at}.width"))?,
+            reach: pair(req(po, "reach", &at)?, &format!("{at}.reach"))?,
+            thickness: po
+                .get("thickness")
+                .map(|t| num(t, &format!("{at}.thickness")))
+                .unwrap_or(Ok(0.85))?,
+        });
+    }
+    if let Some(ln) = o.get("lichen_nodule") {
+        check_keys(o, &["lichen_nodule"], at)?;
+        let at = format!("{at}.lichen_nodule");
+        let lo = obj(ln, &at)?;
+        check_keys(lo, &["radius", "height_scale"], &at)?;
+        return Ok(ScatterMotif::LichenNodule {
+            radius: pair(req(lo, "radius", &at)?, &format!("{at}.radius"))?,
+            height_scale: lo
+                .get("height_scale")
+                .map(|h| num(h, &format!("{at}.height_scale")))
+                .unwrap_or(Ok(0.75))?,
+        });
+    }
+    Err(format!(
+        "{at}: motif must contain 'polypore_shelf' or 'lichen_nodule'"
+    ))
+}
+
 fn parse_shape(v: &JsonValue, at: &str) -> Result<Shape, String> {
     let o = obj(v, at)?;
-    let kinds = ["lathe", "lathe_shell", "loft", "sweep"];
+    let kinds = [
+        "lathe",
+        "lathe_shell",
+        "loft",
+        "sweep",
+        "fascicle_bundle",
+        "surface_scatter",
+    ];
     let present: Vec<&str> = kinds
         .iter()
         .copied()
@@ -423,7 +508,7 @@ fn parse_shape(v: &JsonValue, at: &str) -> Result<Shape, String> {
         .collect();
     if present.len() != 1 {
         return Err(format!(
-            "{at}: a shape needs exactly one of lathe, lathe_shell, loft, sweep"
+            "{at}: a shape needs exactly one of lathe, lathe_shell, loft, sweep, fascicle_bundle, surface_scatter"
         ));
     }
     check_keys(o, &[present[0], "copies"], at)?;
@@ -510,7 +595,7 @@ fn parse_shape(v: &JsonValue, at: &str) -> Result<Shape, String> {
                 subdivisions: count_or("subdivisions", 1)?,
             }
         }
-        _ => {
+        "sweep" => {
             check_keys(b, &["path", "profile", "up", "roll_deg", "closed"], at)?;
             ShapeKind::Sweep {
                 path: parse_path(req(b, "path", at)?, &format!("{at}.path"))?,
@@ -524,6 +609,135 @@ fn parse_shape(v: &JsonValue, at: &str) -> Result<Shape, String> {
                             .map_err(|_| format!("{at}.closed: expected true/false"))
                     })
                     .unwrap_or(Ok(false))?,
+            }
+        }
+        "fascicle_bundle" => {
+            check_keys(
+                b,
+                &[
+                    "origin",
+                    "insertion",
+                    "via",
+                    "radius",
+                    "belly_bulge",
+                    "sag",
+                    "strands",
+                    "twist_turns",
+                    "steps",
+                    "segments",
+                    "up",
+                ],
+                at,
+            )?;
+            let origin = vec3(req(b, "origin", at)?, &format!("{at}.origin"))?;
+            let insertion = vec3(req(b, "insertion", at)?, &format!("{at}.insertion"))?;
+            let via = match b.get("via") {
+                None => Vec::new(),
+                Some(vv) => arr(vv, &format!("{at}.via"))?
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| vec3(p, &format!("{at}.via[{i}]")))
+                    .collect::<Result<Vec<_>, _>>()?,
+            };
+            let strands = match b.get("strands") {
+                None => 3usize,
+                Some(sv) => match Count::parse(sv, &format!("{at}.strands"))? {
+                    Count::Lit(n) if (2..=16).contains(&n) => n,
+                    _ => return Err(format!("{at}.strands: expected an integer in 2..=16")),
+                },
+            };
+            let axis_guess = [
+                insertion[0] - origin[0],
+                insertion[1] - origin[1],
+                insertion[2] - origin[2],
+            ];
+            ShapeKind::FascicleBundle {
+                origin,
+                insertion,
+                via,
+                radius: num(req(b, "radius", at)?, &format!("{at}.radius"))?,
+                belly_bulge: b
+                    .get("belly_bulge")
+                    .map(|x| num(x, &format!("{at}.belly_bulge")))
+                    .unwrap_or(Ok(0.28))?,
+                sag: b
+                    .get("sag")
+                    .map(|x| num(x, &format!("{at}.sag")))
+                    .unwrap_or(Ok(0.0))?,
+                strands,
+                twist_turns: b
+                    .get("twist_turns")
+                    .map(|x| num(x, &format!("{at}.twist_turns")))
+                    .unwrap_or(Ok(1.25))?,
+                steps: count_or("steps", 16)?,
+                segments: Count::parse(req(b, "segments", at)?, &format!("{at}.segments"))?,
+                up: b
+                    .get("up")
+                    .map(|u| vec3(u, &format!("{at}.up")))
+                    .unwrap_or(Ok(default_up(axis_guess)))?,
+            }
+        }
+        _ => {
+            check_keys(
+                b,
+                &[
+                    "on_parts",
+                    "seed",
+                    "count",
+                    "min_spacing",
+                    "min_normal_up",
+                    "bounds",
+                    "growth_up",
+                    "segments",
+                    "motif",
+                ],
+                at,
+            )?;
+            let on_parts = arr(req(b, "on_parts", at)?, &format!("{at}.on_parts"))?
+                .iter()
+                .enumerate()
+                .map(|(i, pv)| {
+                    let s = string(pv, &format!("{at}.on_parts[{i}]"))?;
+                    identifier(&s, &format!("{at}.on_parts[{i}]"))?;
+                    Ok(s)
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            if on_parts.is_empty() || on_parts.len() > 64 {
+                return Err(format!("{at}.on_parts: expected 1..=64 part names"));
+            }
+            let count = match Count::parse(req(b, "count", at)?, &format!("{at}.count"))? {
+                Count::Lit(n) if (1..=512).contains(&n) => n,
+                _ => return Err(format!("{at}.count: expected an integer in 1..=512")),
+            };
+            let bounds = match b.get("bounds") {
+                None => None,
+                Some(bv) => {
+                    let ba = arr(bv, &format!("{at}.bounds"))?;
+                    if ba.len() != 2 {
+                        return Err(format!("{at}.bounds: expected [min_xyz, max_xyz]"));
+                    }
+                    Some([
+                        vec3(&ba[0], &format!("{at}.bounds[0]"))?,
+                        vec3(&ba[1], &format!("{at}.bounds[1]"))?,
+                    ])
+                }
+            };
+            ShapeKind::SurfaceScatter {
+                on_parts,
+                seed: parse_u64_seed(req(b, "seed", at)?, &format!("{at}.seed"))?,
+                count,
+                min_spacing: num(req(b, "min_spacing", at)?, &format!("{at}.min_spacing"))?,
+                min_normal_up: b
+                    .get("min_normal_up")
+                    .map(|x| num(x, &format!("{at}.min_normal_up")))
+                    .unwrap_or(Ok(-1.0))?,
+                bounds,
+                growth_up: b
+                    .get("growth_up")
+                    .map(|u| vec3(u, &format!("{at}.growth_up")))
+                    .unwrap_or(Ok([0.0, 0.0, 1.0]))?,
+                segments: Count::parse(req(b, "segments", at)?, &format!("{at}.segments"))?,
+                motif: parse_scatter_motif(req(b, "motif", at)?, &format!("{at}.motif"))?,
             }
         }
     };
@@ -868,7 +1082,15 @@ impl Recipe {
             let po = obj(p, &at)?;
             check_keys(
                 po,
-                &["name", "material", "role", "attachment", "shapes"],
+                &[
+                    "name",
+                    "material",
+                    "role",
+                    "attachment",
+                    "span_to",
+                    "span_anchors",
+                    "shapes",
+                ],
                 &at,
             )?;
             let pname = string(req(po, "name", &at)?, &at)?;
@@ -900,16 +1122,72 @@ impl Recipe {
             if shapes.is_empty() {
                 return Err(format!("{at}.shapes: at least one shape is required"));
             }
+            let span_to = match po.get("span_to") {
+                None => None,
+                Some(sv) => {
+                    let s = string(sv, &format!("{at}.span_to"))?;
+                    identifier(&s, &format!("{at}.span_to"))?;
+                    if role == Role::ShaderProxy {
+                        return Err(format!(
+                            "{at}.span_to: shader_proxy parts must remain rigidly attached"
+                        ));
+                    }
+                    if s == attachment {
+                        return Err(format!(
+                            "{at}.span_to: must name a different joint than 'attachment'"
+                        ));
+                    }
+                    Some(s)
+                }
+            };
+            let span_anchors = match po.get("span_anchors") {
+                None => None,
+                Some(av) => {
+                    if span_to.is_none() {
+                        return Err(format!("{at}.span_anchors: requires 'span_to'"));
+                    }
+                    let aa = arr(av, &format!("{at}.span_anchors"))?;
+                    if aa.len() != 2 {
+                        return Err(format!(
+                            "{at}.span_anchors: expected [origin_xyz, insertion_xyz]"
+                        ));
+                    }
+                    Some([
+                        vec3(&aa[0], &format!("{at}.span_anchors[0]"))?,
+                        vec3(&aa[1], &format!("{at}.span_anchors[1]"))?,
+                    ])
+                }
+            };
             parts.push(PartSpec {
                 name: pname,
                 material,
                 role,
                 attachment,
+                span_to,
+                span_anchors,
                 shapes,
             });
         }
         if parts.is_empty() {
             return Err("parts: at least one part is required".into());
+        }
+        {
+            let mut built_names = BTreeSet::new();
+            for (pi, p) in parts.iter().enumerate() {
+                for (si, s) in p.shapes.iter().enumerate() {
+                    if let ShapeKind::SurfaceScatter { on_parts, .. } = &s.kind {
+                        for host in on_parts {
+                            if !built_names.contains(host) {
+                                return Err(format!(
+                                    "parts[{pi}].shapes[{si}].surface_scatter.on_parts: '{}' must name an earlier part in 'parts'",
+                                    host
+                                ));
+                            }
+                        }
+                    }
+                }
+                built_names.insert(p.name.clone());
+            }
         }
 
         let mut sockets = Vec::new();
@@ -1045,6 +1323,15 @@ impl Recipe {
                             }
                         }
                     }
+                    ShapeKind::FascicleBundle {
+                        steps, segments, ..
+                    } => {
+                        note(steps);
+                        note(segments);
+                    }
+                    ShapeKind::SurfaceScatter { segments, .. } => {
+                        note(segments);
+                    }
                 }
             }
         }
@@ -1155,7 +1442,12 @@ impl Recipe {
         out
     }
 
-    fn build_shape(&self, shape: &Shape, master: bool) -> Result<Vec<Mesh>, String> {
+    fn build_shape(
+        &self,
+        shape: &Shape,
+        built_parts: &[Part],
+        master: bool,
+    ) -> Result<Vec<Mesh>, String> {
         let mesh = match &shape.kind {
             ShapeKind::Lathe {
                 origin,
@@ -1223,6 +1515,68 @@ impl Recipe {
                     sweep_capped(&pts, &prof, *up, roll_deg.to_radians())?
                 }
             }
+            ShapeKind::FascicleBundle {
+                origin,
+                insertion,
+                via,
+                radius,
+                belly_bulge,
+                sag,
+                strands,
+                twist_turns,
+                steps,
+                segments,
+                up,
+            } => fascicle_bundle(
+                &FascicleSpec {
+                    origin: *origin,
+                    insertion: *insertion,
+                    via: via.clone(),
+                    radius: *radius,
+                    belly_bulge: *belly_bulge,
+                    sag: *sag,
+                    strands: *strands,
+                    twist_turns: *twist_turns,
+                    steps: self.count(steps, master),
+                    ring_segments: self.count(segments, master),
+                    up_hint: *up,
+                },
+                master,
+            )?,
+            ShapeKind::SurfaceScatter {
+                on_parts,
+                seed,
+                count,
+                min_spacing,
+                min_normal_up,
+                bounds,
+                growth_up,
+                segments,
+                motif,
+            } => {
+                let mut host_refs = Vec::with_capacity(on_parts.len());
+                for hname in on_parts {
+                    let hp = built_parts
+                        .iter()
+                        .find(|bp| &bp.name == hname)
+                        .ok_or_else(|| format!("surface_scatter: missing host part '{hname}'"))?;
+                    host_refs.push(&hp.mesh);
+                }
+                surface_scatter(
+                    &host_refs,
+                    &SurfaceScatterSpec {
+                        seed: *seed,
+                        count: *count,
+                        min_spacing: *min_spacing,
+                        min_normal_up: *min_normal_up,
+                        bounds: *bounds,
+                        growth_up: *growth_up,
+                        segments: self.count(segments, master),
+                        motif: motif.clone(),
+                    },
+                    master,
+                )?
+            }
         };
         Ok(match &shape.copies {
             None => vec![mesh],
@@ -1277,7 +1631,7 @@ impl Recipe {
             let mut meshes = Vec::new();
             for (i, s) in p.shapes.iter().enumerate() {
                 meshes.extend(
-                    self.build_shape(s, master)
+                    self.build_shape(s, &parts, master)
                         .map_err(|e| format!("part '{}' shape {i}: {e}", p.name))?,
                 );
             }
@@ -1331,13 +1685,17 @@ impl Recipe {
                     (Some(pi), rig.joints[pi].pivot)
                 }
             };
+            let roundtrip_rig_f32 = |x: f32| -> f32 {
+                let clean = if x.abs() < 5e-7 { 0.0 } else { x };
+                format!("{clean:.6}").parse::<f32>().unwrap_or(clean)
+            };
             joints.push(JointDef {
                 name: j.name.clone(),
                 parent,
                 rest_local_translation: [
-                    j.pivot[0] - base[0],
-                    j.pivot[1] - base[1],
-                    j.pivot[2] - base[2],
+                    roundtrip_rig_f32(j.pivot[0] - base[0]),
+                    roundtrip_rig_f32(j.pivot[1] - base[1]),
+                    roundtrip_rig_f32(j.pivot[2] - base[2]),
                 ],
                 rest_local_rotation: [0.0, 0.0, 0.0, 1.0],
                 rest_local_scale: 1.0,
@@ -1359,7 +1717,7 @@ impl Recipe {
         };
         spec.attach_world_sockets(&self.sockets, limits)?;
         let vrig = spec.validate(limits)?;
-        let bindings = SceneBindings::from_rigid_scene(&scene, &vrig)?;
+        let bindings = self.bindings_for_scene(&scene, &vrig)?;
         bindings.validate(&scene, &vrig, limits)?;
 
         let mut clips = Vec::with_capacity(rig.clips.len());
@@ -1374,6 +1732,103 @@ impl Recipe {
         };
         anims.validate(&vrig, limits)?;
         Ok((scene, spec, vrig, bindings, anims))
+    }
+
+    /// Returns true if any part in this recipe uses 2-bone `span_to` LBS skinning.
+    pub fn has_weighted_spans(&self) -> bool {
+        self.parts.iter().any(|p| p.span_to.is_some())
+    }
+
+    /// Synthesize deterministic `SceneBindings` (rigid parts + optional 2-bone Hermite `span_to`
+    /// LBS parts) for `scene` (`game`, `master`, or `surfaces-only` filtered subset).
+    pub fn bindings_for_scene(
+        &self,
+        scene: &Scene,
+        vrig: &ValidatedRig,
+    ) -> Result<SceneBindings, String> {
+        if !self.has_weighted_spans() {
+            return SceneBindings::from_rigid_scene(scene, vrig);
+        }
+        let spec_by_name: BTreeMap<&str, &PartSpec> =
+            self.parts.iter().map(|ps| (ps.name.as_str(), ps)).collect();
+        let nj = vrig.spec.joints.len();
+        let mut out_parts = Vec::with_capacity(scene.parts.len());
+
+        for sp in &scene.parts {
+            let ps = spec_by_name.get(sp.name.as_str()).ok_or_else(|| {
+                format!(
+                    "scene part '{}' not found in recipe '{}'",
+                    sp.name, self.name
+                )
+            })?;
+            let &j0 = vrig
+                .joint_index_by_name
+                .get(&ps.attachment)
+                .ok_or_else(|| {
+                    format!(
+                        "part '{}' attachment '{}' does not match any joint in rig '{}'",
+                        sp.name, ps.attachment, self.name
+                    )
+                })?;
+
+            if let Some(ref span_name) = ps.span_to {
+                let &j1 = vrig.joint_index_by_name.get(span_name).ok_or_else(|| {
+                    format!(
+                        "part '{}' span_to '{}' does not match any joint in rig '{}'",
+                        sp.name, span_name, self.name
+                    )
+                })?;
+                let (a0, a1) = match ps.span_anchors {
+                    Some([p0, p1]) => (p0, p1),
+                    None => {
+                        let m0 = &vrig.world_bind_matrices[j0].0;
+                        let m1 = &vrig.world_bind_matrices[j1].0;
+                        ([m0[12], m0[13], m0[14]], [m1[12], m1[13], m1[14]])
+                    }
+                };
+                let axis = [a1[0] - a0[0], a1[1] - a0[1], a1[2] - a0[2]];
+                let len_sq = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2];
+                if !len_sq.is_finite() || len_sq <= 1e-6 {
+                    return Err(format!(
+                        "part '{}': span anchors between '{}' and '{}' coincide; supply distinct 'span_anchors'",
+                        sp.name, ps.attachment, span_name
+                    ));
+                }
+                let mut vweights = Vec::with_capacity(sp.mesh.positions.len());
+                for &pos in &sp.mesh.positions {
+                    let rel = [pos[0] - a0[0], pos[1] - a0[1], pos[2] - a0[2]];
+                    let t = ((rel[0] * axis[0] + rel[1] * axis[1] + rel[2] * axis[2]) / len_sq)
+                        .clamp(0.0, 1.0);
+                    let w1 = t * t * (3.0 - 2.0 * t);
+                    let w0 = 1.0 - w1;
+                    vweights.push(VertexWeights::from_influences(&[(j0, w0), (j1, w1)], nj)?);
+                }
+                out_parts.push(PartBinding {
+                    part_name: sp.name.clone(),
+                    role: sp.role,
+                    mode: BindingMode::Weighted {
+                        original_vertex_weights: vweights,
+                    },
+                });
+            } else {
+                out_parts.push(PartBinding {
+                    part_name: sp.name.clone(),
+                    role: sp.role,
+                    mode: BindingMode::Rigid {
+                        joint_index: j0,
+                        joint_name: ps.attachment.clone(),
+                        source: "part_attachment".into(),
+                    },
+                });
+            }
+        }
+
+        Ok(SceneBindings {
+            schema: BINDINGS_SCHEMA_V01.into(),
+            fixture_name: vrig.spec.fixture_name.clone(),
+            rig_fingerprint: vrig.rig_fingerprint.clone(),
+            parts: out_parts,
+        })
     }
 
     fn sample_clip(

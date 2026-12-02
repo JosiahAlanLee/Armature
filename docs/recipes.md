@@ -21,13 +21,15 @@ The CLI loads the file once and then refers to the asset by the recipe's `name`,
 from one stage (`unwrap`, `bake`, `rig`, ...) match the next stage as long as you pass the same
 recipe. A recipe may not reuse a built-in fixture name.
 
-Two worked examples live in `examples/recipes/`:
+Three worked examples live in `examples/recipes/`:
 
 - `cage_lamp.json`: a caged bulkhead wall lamp (back box, turned fitter, hollow glass globe, swept
   wire cage, bent conduit, screws, a glow `shader_proxy`). It reproduces the hand-written Rust
   fixture from the 2026-11-30 dogfood exactly (same triangle counts at both detail levels).
 - `lever_switch.json`: a wall throw switch with a two-joint rig and three clips. Its first draft
   failed `check-motion` (the lever tail passed 0.04 u from the box); moving the pivot out fixed it.
+- `fungal_limb.json`: an articulated shuttering limb driven by spanning `fascicle_bundle`
+  musculature (`span_to` 2-bone LBS weights) and colonized via deterministic `surface_scatter`.
 
 ## Conventions
 
@@ -87,12 +89,15 @@ picks a pattern from words in the material name:
 ```
 
 `role` is `surface` (default) or `shader_proxy` (an invisible volume for an engine effect, like
-the lamp's glow). `attachment` defaults to `root`; when the recipe has a rig it must name a joint.
-A part's shapes (and their copies) are merged into one mesh.
+the lamp's glow). `attachment` defaults to `root`; when the recipe has a rig it must name a joint. Optional
+`span_to` (`"span_to": "forearm"`) and `span_anchors` (`[[x0, y0, z0], [x1, y1, z1]]`) assign
+smooth Hermite 2-bone LBS weights between `attachment` and `span_to` so spanning tendons and
+fascicle bellies stretch cleanly across joints (`surface` parts only). A part's shapes (and their
+copies) are merged into one mesh.
 
 ### Shapes
 
-Each shape has exactly one of the four kinds below, plus optional `copies`.
+Each shape has exactly one of the six kinds below, plus optional `copies`.
 
 **`lathe`**: a solid of revolution. `stations` are `[s, r]`: distance along `axis` from `origin`,
 and radius there; `s` must strictly increase and `r` must be positive.
@@ -139,6 +144,34 @@ parallel to the path's start; `roll_deg` turns the profile; `closed: true` makes
                                   "radius": 1.6, "from_deg": 0, "to_deg": 90, "steps": "bend" } },
                        [-1.7, 0, 13.6] ],
              "profile": { "circle": 0.5, "segments": "pipe" }, "up": [0, 1, 0] } }
+```
+
+**`fascicle_bundle`**: a tensioned anatomical or mycelial muscle/tendon bundle between `origin` and
+`insertion` (with optional `via` guide points, fusiform `belly_bulge`, parabolic `-Z` `sag`,
+`strands`, and `twist_turns`). At `game` detail it builds a single unified envelope solid (one UV
+chart); at `master` detail it builds `strands` helically wound closed hyphal tubes plus a recessed
+core so `armature bake` transfers strand crevices and ambient occlusion onto the game hull.
+
+```json
+{ "fascicle_bundle": { "origin": [2.2, 0, 28.5], "via": [[3.3, 0, 17.5]],
+                       "insertion": [2.0, 0, 5.5], "radius": 1.15, "belly_bulge": 0.38,
+                       "sag": 0.0, "strands": 4, "twist_turns": 1.75,
+                       "steps": "fascicle_steps", "segments": "fascicle_seg", "up": [1, 0, 0] } }
+```
+
+**`surface_scatter`**: deterministic `SplitMix64` area-weighted blue-noise colony growth seated
+onto one or more earlier parts (`on_parts`), filtered by `min_spacing`, `min_normal_up` against
+`growth_up`, and optional `bounds` (`[min_xyz, max_xyz]`). Sample anchors and random scales stay
+identical between `game` and `master` LODs; `motif` is either `polypore_shelf` (`width`, `reach`,
+`thickness`) or `lichen_nodule` (`radius`, `height_scale`).
+
+```json
+{ "surface_scatter": { "on_parts": ["upper_strut"], "seed": 152, "count": 5,
+                       "min_spacing": 2.4, "min_normal_up": -0.25,
+                       "bounds": [[-0.95, 1.75, 17], [0.95, 2.35, 30.5]],
+                       "segments": "scatter_seg",
+                       "motif": { "polypore_shelf": { "width": [1.8, 2.8],
+                                                      "reach": [1.5, 2.4], "thickness": 0.95 } } } }
 ```
 
 ### Profiles

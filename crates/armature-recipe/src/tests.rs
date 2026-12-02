@@ -113,3 +113,84 @@ fn errors_name_the_offending_field() {
     let e = Recipe::from_json_str(&base.replace("\"segments\":8", "\"segments\":8.5")).unwrap_err();
     assert!(e.contains("parts[0].shapes[0].lathe.segments"), "{e}");
 }
+
+#[test]
+fn non_dyadic_pivot_differences_roundtrip_rig_fingerprint() {
+    let json = r#"{
+      "schema": "armature.recipe.v0.1",
+      "name": "pivot_ulp_probe",
+      "detail": { "game": { "seg": 6 }, "master": { "seg": 12 } },
+      "materials": [{ "name": "iron", "base_color": [0.2, 0.2, 0.2, 1.0] }],
+      "parts": [{
+        "name": "forearm",
+        "material": "iron",
+        "attachment": "hand",
+        "shapes": [{
+          "lathe": {
+            "origin": [1.0, -21.4, 42.0],
+            "axis": [0, 0, 1],
+            "stations": [[0.0, 0.4], [2.0, 0.4]],
+            "segments": "seg"
+          }
+        }]
+      }],
+      "rig": {
+        "joints": [
+          { "name": "root", "pivot": [0.0, 0.0, 0.0] },
+          { "name": "elbow", "parent": "root", "pivot": [-1.5, -18.1, 60.0] },
+          { "name": "hand", "parent": "elbow", "pivot": [1.0, -21.4, 43.0] }
+        ],
+        "clips": [{
+          "name": "IDLE",
+          "fps": 24,
+          "frames": 4,
+          "tracks": [{ "joint": "hand", "axis": [0, 1, 0], "keys": [[0, 0], [3, 5]] }]
+        }]
+      }
+    }"#;
+    let recipe = Recipe::from_json_str(json).unwrap();
+    let limits = RigLimits::default();
+    let (_scene, spec, vrig, bindings, anims) = recipe.rig_bundle(limits).unwrap();
+    let dir = std::env::temp_dir().join(format!("armature_pivot_ulp_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    armature_rig::write_rig_bundle(&dir, &spec, &vrig, &bindings, &anims, limits).unwrap();
+    let (_s2, vrig2, _b2, anims2) = armature_rig::load_rig_bundle(&dir, limits).unwrap();
+    assert_eq!(vrig.rig_fingerprint, vrig2.rig_fingerprint);
+    anims2.validate(&vrig2, limits).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fungal_limb_recipe_builds_dual_lod_fascicles_scatter_and_weighted_spans() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/recipes/fungal_limb.json");
+    let recipe = Recipe::load(&path).unwrap();
+    assert!(recipe.has_weighted_spans());
+
+    let game = recipe.build_scene(false).unwrap();
+    let master = recipe.build_scene(true).unwrap();
+    game.validate(armature_core::Limits::default()).unwrap();
+    master.validate(armature_core::Limits::default()).unwrap();
+    assert!(master.parts[3].mesh.triangles.len() > game.parts[3].mesh.triangles.len() * 2);
+
+    let limits = RigLimits::default();
+    let (_scene, spec, vrig, bindings, anims) = recipe.rig_bundle(limits).unwrap();
+    let dir = std::env::temp_dir().join(format!("armature_fungal_limb_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    armature_rig::write_rig_bundle(&dir, &spec, &vrig, &bindings, &anims, limits).unwrap();
+    let (_s2, vrig2, bindings2, anims2) = armature_rig::load_rig_bundle(&dir, limits).unwrap();
+    bindings2.validate(&game, &vrig2, limits).unwrap();
+    let master_bindings = recipe.bindings_for_scene(&master, &vrig2).unwrap();
+    master_bindings.validate(&master, &vrig2, limits).unwrap();
+    let report = armature_rig::audit_motion_and_write_bundle(
+        None, &game, &vrig2, &bindings2, &anims2, 128, limits,
+    )
+    .unwrap();
+    assert_eq!(report.intersection_count, 0);
+    assert!(
+        report.moving_min_distance >= 0.25,
+        "moving_min={}",
+        report.moving_min_distance
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1130,16 +1130,30 @@ fn parse_and_run_validate_rig(tail: &[String]) -> Result<(), String> {
     }
     let game_scene = build_validated_rig_scene(fixture, false)?;
     spec.validate_against_game_scene(&game_scene)?;
-    let target_scene = if master {
+    let (target_scene, target_bindings) = if master {
         let m_scene = build_validated_rig_scene(fixture, true)?;
-        bindings.validate_lod_correspondence(&game_scene, &m_scene, &vrig, limits)?;
-        m_scene
+        if let Some(rec) = registered_recipe(fixture) {
+            if rec.has_weighted_spans() {
+                bindings.validate(&game_scene, &vrig, limits)?;
+                let mb = rec.bindings_for_scene(&m_scene, &vrig)?;
+                mb.validate(&m_scene, &vrig, limits)?;
+                (m_scene, mb)
+            } else {
+                bindings.validate_lod_correspondence(&game_scene, &m_scene, &vrig, limits)?;
+                let mb = SceneBindings::from_rigid_scene(&m_scene, &vrig)?;
+                (m_scene, mb)
+            }
+        } else {
+            bindings.validate_lod_correspondence(&game_scene, &m_scene, &vrig, limits)?;
+            let mb = SceneBindings::from_rigid_scene(&m_scene, &vrig)?;
+            (m_scene, mb)
+        }
     } else {
         bindings.validate(&game_scene, &vrig, limits)?;
-        game_scene
+        (game_scene, bindings.clone())
     };
     let bind_pose = anims.clips[0].sample_at_time(&vrig, 0.0)?;
-    let eval = evaluate_posed_scene(&target_scene, &vrig, &bindings, &bind_pose, limits)?;
+    let eval = evaluate_posed_scene(&target_scene, &vrig, &target_bindings, &bind_pose, limits)?;
     println!(
         "validated rig {fixture} ({}): {} joints, {} bound parts, {} clips, edge_drift={:.2e}, socket_drift={:.2e} u",
         if master { "master" } else { "game" },
@@ -1272,9 +1286,19 @@ fn parse_and_run_animate(tail: &[String]) -> Result<(), String> {
 
     let game_scene = build_validated_rig_scene(&fixture, false)?;
     spec.validate_against_game_scene(&game_scene)?;
+    let weighted_recipe = registered_recipe(&fixture).filter(|r| r.has_weighted_spans());
     let base_scene = if master {
         let m_scene = build_validated_rig_scene(&fixture, true)?;
-        loaded_bindings.validate_lod_correspondence(&game_scene, &m_scene, &vrig, rig_limits)?;
+        if weighted_recipe.is_some() {
+            loaded_bindings.validate(&game_scene, &vrig, rig_limits)?;
+        } else {
+            loaded_bindings.validate_lod_correspondence(
+                &game_scene,
+                &m_scene,
+                &vrig,
+                rig_limits,
+            )?;
+        }
         m_scene
     } else {
         game_scene
@@ -1284,12 +1308,18 @@ fn parse_and_run_animate(tail: &[String]) -> Result<(), String> {
         let filtered = filter_scene_by_role(&base_scene, Role::Surface, true)?;
         let filtered_bindings = if fixture == "deformable_limb" {
             loaded_bindings
+        } else if let Some(ref rec) = weighted_recipe {
+            rec.bindings_for_scene(&filtered, &vrig)?
         } else {
             SceneBindings::from_rigid_scene(&filtered, &vrig)?
         };
         (filtered, filtered_bindings)
     } else if master && fixture != "deformable_limb" {
-        let mb = SceneBindings::from_rigid_scene(&base_scene, &vrig)?;
+        let mb = if let Some(ref rec) = weighted_recipe {
+            rec.bindings_for_scene(&base_scene, &vrig)?
+        } else {
+            SceneBindings::from_rigid_scene(&base_scene, &vrig)?
+        };
         (base_scene, mb)
     } else {
         (base_scene, loaded_bindings)

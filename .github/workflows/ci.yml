@@ -93,3 +93,11 @@ jobs:
           ./target/release/armature validate-rig examples/recipes/lever_switch.json --rig out/switch_rig --master
           ./target/release/armature check-motion examples/recipes/lever_switch.json out/switch_motion --rig out/switch_rig --size 256
           ./target/release/armature animate examples/recipes/lever_switch.json out/switch_anim.glb --rig out/switch_rig --metres
+          ./target/release/armature validate examples/recipes/fungal_limb.json --master
+          ./target/release/armature unwrap examples/recipes/fungal_limb.json out/fl_uv --size 512
+          ./target/release/armature bake examples/recipes/fungal_limb.json out/fl_bake --uv out/fl_uv --ray-distance 0.6
+          ./target/release/armature reproject examples/recipes/fungal_limb.json out/fl_surf --uv out/fl_uv --bake out/fl_bake --procedural
+          ./target/release/armature rig examples/recipes/fungal_limb.json out/fl_rig
+          ./target/release/armature validate-rig examples/recipes/fungal_limb.json --rig out/fl_rig --master
+          ./target/release/armature check-motion examples/recipes/fungal_limb.json out/fl_motion --rig out/fl_rig --size 128
+          ./target/release/armature animate examples/recipes/fungal_limb.json out/fl_anim.glb --rig out/fl_rig --surface out/fl_surf --metres
