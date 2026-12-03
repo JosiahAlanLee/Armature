@@ -155,6 +155,12 @@ pub(crate) fn join_rings(tris: &mut Vec<Triangle>, upper: u32, lower: u32, n: u3
 /// Construct a single panel by projecting the rim for triangulation and
 /// displacing its two faces along the same thickness axis.
 pub fn panel_shell(spec: &PanelShell) -> Result<Mesh, String> {
+    panel_shell_with_faces(spec).map(|(mesh, _)| mesh)
+}
+
+/// Returns the mesh and number of triangles in each face. The front comes
+/// first, then the back, then all bevels and edge walls.
+pub fn panel_shell_with_faces(spec: &PanelShell) -> Result<(Mesh, usize), String> {
     let mut boundary = spec.boundary.clone();
     if boundary.len() > 3 && boundary.first() == boundary.last() {
         boundary.pop();
@@ -296,6 +302,7 @@ pub fn panel_shell(spec: &PanelShell) -> Result<Mesh, String> {
     let back = face.len() as u32;
     let mut positions: Vec<_> = face.iter().map(|&p| add(p, scale(n, half))).collect();
     positions.extend(face.iter().map(|&p| add(p, scale(n, -half))));
+    let face_triangles = tris.len();
     let back_tris: Vec<_> = tris
         .iter()
         .map(|&[a, b, c]| [a + back, c + back, b + back])
@@ -325,7 +332,7 @@ pub fn panel_shell(spec: &PanelShell) -> Result<Mesh, String> {
         triangles: tris,
     };
     validate_closed_solid(&mesh, MAX_PRIMITIVE_VERTICES, MAX_PRIMITIVE_TRIANGLES)?;
-    Ok(mesh)
+    Ok((mesh, face_triangles))
 }
 
 #[cfg(test)]

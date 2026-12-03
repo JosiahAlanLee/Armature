@@ -278,6 +278,36 @@ a seeded notch, capped relative to their length. Use a shallower depth or bevel 
 The faces and rim form one indexed solid. The unwrap can keep broad planar faces together.
 See [leaded_glass.json](../examples/recipes/leaded_glass.json).
 
+### Named panel materials
+
+Add `panel_materials` beside `panel_shell` to assign declared material names
+to the front, back, or rim independently. The rim includes bevels and the
+edge wall. Omitted regions retain the shape's resolved material, including
+its optional tint. Panel names must be unique within their part.
+
+```json
+{
+  "panel_materials": {"name": "mantle", "front": "glass", "back": "iron", "rim": "iron"},
+  "panel_shell": {"boundary": [[0,0,0],[8,0,0],[7,6,0],[0,4,0]], "thickness": 0.5}
+}
+```
+
+Each explicit assignment has a distinct ID named
+`<material>--<part>--<panel>--<region>`. Copies of a shape share these IDs.
+The assignment keeps the declared material's PBR properties and adds no
+geometry. The front follows the authored boundary winding.
+
+Run `condition --material-masks` to inspect the material palette, the
+per-material masks and their IDs in `conditioning_manifest.json`. After
+`reproject`, use `coverage_palette.png` and the manifest's coverage legend
+to distinguish observed areas, tile fallback and rejected samples. For meshes with
+face overrides, the surface manifest also reports `material_coverage` by 1-based
+conditioning material ID. When
+supplying external `material_tiles.by_material`, use the explicit IDs listed
+in the conditioning manifest. Several IDs can point at the same tile file.
+
+See [panel_regions.json](../examples/recipes/panel_regions.json).
+
 ### Guided strip
 
 A `guided_strip` takes two guides, `left` and `right`, each a polyline of 2 to 256 3D points,
