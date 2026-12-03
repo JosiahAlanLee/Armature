@@ -101,3 +101,12 @@ jobs:
           ./target/release/armature validate-rig examples/recipes/fungal_limb.json --rig out/fl_rig --master
           ./target/release/armature check-motion examples/recipes/fungal_limb.json out/fl_motion --rig out/fl_rig --size 128
           ./target/release/armature animate examples/recipes/fungal_limb.json out/fl_anim.glb --rig out/fl_rig --surface out/fl_surf --metres
+          ./target/release/armature validate examples/recipes/ecorche_arm.json --master
+          ./target/release/armature unwrap examples/recipes/ecorche_arm.json out/ec_uv --size 512
+          ./target/release/armature bake examples/recipes/ecorche_arm.json out/ec_bake --uv out/ec_uv --ray-distance 0.65
+          ./target/release/armature reproject examples/recipes/ecorche_arm.json out/ec_surf --uv out/ec_uv --bake out/ec_bake --procedural
+          ./target/release/armature rig examples/recipes/ecorche_arm.json out/ec_rig
+          ./target/release/armature validate-rig examples/recipes/ecorche_arm.json --rig out/ec_rig --master
+          ./target/release/armature check-motion examples/recipes/ecorche_arm.json out/ec_motion --rig out/ec_rig --size 128
+          ./target/release/armature animate examples/recipes/ecorche_arm.json out/ec_anim.glb --rig out/ec_rig --surface out/ec_surf --metres
+          ./target/release/armature animate examples/recipes/ecorche_arm.json out/ec_anim.iqm --rig out/ec_rig --surface out/ec_surf

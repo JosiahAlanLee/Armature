@@ -18,6 +18,7 @@ pub mod growth;
 pub mod helmet;
 pub mod lathe;
 pub mod loft;
+pub mod muscle;
 pub mod panel;
 pub mod recess;
 pub mod shell;
@@ -34,6 +35,7 @@ pub use growth::{
 };
 pub use helmet::{helmet, helmet_sockets, helmet_with_cuirass};
 pub use lathe::{lathe_shell, lathe_solid};
+pub use muscle::{muscle_belly, muscle_sheet, MuscleBellySpec, MuscleSheetSpec};
 pub use sweep::{profile_circle, profile_ellipse};
 pub use validate::merge_meshes;
 
