@@ -1,0 +1,471 @@
+{
+ "schema": "armature.recipe.v0.1",
+ "name": "ecorche_arm",
+ "summary": "Anatomical mob forequarter & upper-limb study demonstrating muscle_belly (bicipital, tricipital, asymmetric forearm, and inscribed myomere forms), muscle_sheet (convergent pectoral and deltoid fans), bilateral mirror copies, tendon-locked span_chain weighting, and pose-driven flexion bulge joints.",
+ "detail": {
+  "game": {
+   "bone_ring": 10,
+   "muscle_steps": 16,
+   "muscle_seg": 12,
+   "sheet_steps": 8,
+   "sheet_across": 10
+  },
+  "master": {
+   "bone_ring": 24,
+   "muscle_steps": 30,
+   "muscle_seg": 24,
+   "sheet_steps": 16,
+   "sheet_across": 24
+  }
+ },
+ "materials": [
+  {
+   "name": "ossified_bone",
+   "base_color": [0.56, 0.52, 0.43, 1.0],
+   "metallic": 0.0,
+   "roughness": 0.80
+  },
+  {
+   "name": "striated_muscle",
+   "base_color": [0.36, 0.085, 0.072, 1.0],
+   "metallic": 0.0,
+   "roughness": 0.66
+  },
+  {
+   "name": "sinew_aponeurosis",
+   "base_color": [0.62, 0.56, 0.48, 1.0],
+   "metallic": 0.0,
+   "roughness": 0.56
+  },
+  {
+   "name": "cast_iron_pin",
+   "base_color": [0.09, 0.085, 0.08, 1.0],
+   "metallic": 0.84,
+   "roughness": 0.62
+  }
+ ],
+ "parts": [
+  {
+   "name": "sternum_column",
+   "material": "ossified_bone",
+   "attachment": "thorax",
+   "shapes": [
+    {
+     "loft": {
+      "sections": [
+       {
+        "origin": [1.8, 0.0, 44.0],
+        "normal": [0.0, 0.0, 1.0],
+        "up": [1.0, 0.0, 0.0],
+        "profile": { "beveled_rect": [2.2, 1.5, 0.35] }
+       },
+       {
+        "origin": [2.2, 0.0, 58.0],
+        "normal": [0.0, 0.0, 1.0],
+        "up": [1.0, 0.0, 0.0],
+        "profile": { "beveled_rect": [3.0, 1.8, 0.42] }
+       },
+       {
+        "origin": [1.6, 0.0, 70.5],
+        "normal": [0.0, 0.0, 1.0],
+        "up": [1.0, 0.0, 0.0],
+        "profile": { "beveled_rect": [3.6, 2.0, 0.45] }
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "thoracic_rib_arches",
+   "material": "ossified_bone",
+   "attachment": "thorax",
+   "shapes": [
+    {
+     "sweep": {
+      "path": [
+       [1.9, 1.2, 65.5],
+       [2.4, 5.4, 65.0],
+       [0.4, 8.2, 65.4],
+       [-3.2, 6.8, 66.2],
+       [-4.6, 1.6, 66.8]
+      ],
+      "profile": { "ellipse": [0.58, 0.88], "segments": "bone_ring" },
+      "up": [0.0, 0.0, 1.0]
+     },
+     "copies": {
+      "translate": [
+       [0.0, 0.0, 0.0],
+       [0.0, 0.0, -4.4],
+       [-0.2, -0.3, -8.8],
+       [-0.4, -0.7, -13.2]
+      ]
+     }
+    },
+    {
+     "sweep": {
+      "path": [
+       [1.6, 1.1, 69.8],
+       [1.2, 6.0, 70.6],
+       [-0.4, 11.4, 70.2]
+      ],
+      "profile": { "circle": 0.68, "segments": "bone_ring" },
+      "up": [0.0, 0.0, 1.0]
+     },
+     "copies": {
+      "mirror": { "origin": [0.0, 0.0, 0.0], "normal": [0.0, 1.0, 0.0], "keep_original": true }
+     }
+    }
+   ]
+  },
+  {
+   "name": "serratus_myomeres",
+   "material": "striated_muscle",
+   "attachment": "thorax",
+   "shapes": [
+    {
+     "tint": [0.90, 0.84, 0.84],
+     "muscle_belly": {
+      "origin": [1.8, 6.8, 63.0],
+      "via": [[1.4, 7.6, 55.5]],
+      "insertion": [0.9, 6.4, 47.0],
+      "radius": [1.55, 0.95],
+      "peak_at": 0.45,
+      "tendon_ends": [0.10, 0.12],
+      "belly_bulge": 0.35,
+      "inscriptions": 3,
+      "inscription_depth": 0.28,
+      "steps": "muscle_steps",
+      "segments": "muscle_seg",
+      "up": [0.4, 0.9, 0.0]
+     }
+    }
+   ]
+  },
+  {
+   "name": "humerus_shaft",
+   "material": "ossified_bone",
+   "attachment": "upper_arm",
+   "shapes": [
+    {
+     "lathe": {
+      "origin": [0.0, 12.6, 42.0],
+      "axis": [0.0, 0.0, 1.0],
+      "up": [1.0, 0.0, 0.0],
+      "stations": [
+       [0.0, 1.55],
+       [1.6, 1.85],
+       [4.0, 1.18],
+       [12.0, 1.08],
+       [22.5, 1.28],
+       [25.8, 1.95],
+       [27.2, 1.45]
+      ],
+      "segments": "bone_ring"
+     }
+    },
+    {
+     "material_variant": "iron_hinge",
+     "tint": [0.22, 0.22, 0.24],
+     "lathe": {
+      "origin": [0.0, 10.6, 42.0],
+      "axis": [0.0, 1.0, 0.0],
+      "up": [0.0, 0.0, 1.0],
+      "stations": [[0.0, 0.82], [0.4, 0.98], [3.6, 0.98], [4.0, 0.82]],
+      "segments": "bone_ring"
+     }
+    }
+   ]
+  },
+  {
+   "name": "forearm_radius_ulna",
+   "material": "ossified_bone",
+   "attachment": "forearm",
+   "shapes": [
+    {
+     "lathe": {
+      "origin": [0.0, 12.6, 19.5],
+      "axis": [0.0, 0.0, 1.0],
+      "up": [1.0, 0.0, 0.0],
+      "stations": [
+       [0.0, 1.32],
+       [1.5, 1.48],
+       [4.5, 0.96],
+       [16.5, 1.12],
+       [20.2, 1.52],
+       [21.6, 1.18]
+      ],
+      "segments": "bone_ring"
+     }
+    }
+   ]
+  },
+  {
+   "name": "pectoralis_major_L",
+   "material": "striated_muscle",
+   "attachment": "thorax",
+   "span_to": "upper_arm",
+   "span_anchors": [[2.6, 1.6, 62.0], [1.4, 12.0, 62.5]],
+   "span_tendons": [0.18, 0.14],
+   "shapes": [
+    {
+     "muscle_sheet": {
+      "origin_line": [
+       [2.2, 1.4, 69.2],
+       [2.9, 1.3, 64.2],
+       [3.0, 1.4, 59.2],
+       [2.5, 1.6, 54.5]
+      ],
+      "insertion_line": [
+       [1.5, 11.8, 64.2],
+       [1.3, 11.9, 60.4]
+      ],
+      "thickness": [0.34, 1.65],
+      "peak_at": 0.42,
+      "arch": 1.35,
+      "outward": [1.0, 0.2, 0.0],
+      "lobes": 4,
+      "groove_depth": 0.36,
+      "steps": "sheet_steps",
+      "across": "sheet_across"
+     }
+    }
+   ]
+  },
+  {
+   "name": "deltoid_cap_L",
+   "material": "striated_muscle",
+   "attachment": "thorax",
+   "span_to": "upper_arm",
+   "span_anchors": [[0.0, 10.6, 70.4], [0.0, 13.8, 56.5]],
+   "span_tendons": [0.14, 0.18],
+   "shapes": [
+    {
+     "tint": [0.96, 0.90, 0.88],
+     "muscle_sheet": {
+      "origin_line": [
+       [1.9, 10.2, 70.2],
+       [0.0, 11.6, 70.8],
+       [-2.1, 10.2, 70.0]
+      ],
+      "insertion_line": [
+       [0.8, 14.0, 56.8],
+       [-0.8, 14.0, 56.8]
+      ],
+      "thickness": [0.32, 1.55],
+      "peak_at": 0.40,
+      "arch": 1.25,
+      "outward": [0.0, 1.0, 0.15],
+      "lobes": 3,
+      "groove_depth": 0.34,
+      "steps": "sheet_steps",
+      "across": "sheet_across"
+     }
+    }
+   ]
+  },
+  {
+   "name": "biceps_brachii_L",
+   "material": "striated_muscle",
+   "attachment": "upper_arm",
+   "span_tendons": [0.14, 0.16],
+   "span_chain": [
+    { "joint": "upper_arm", "anchor": [1.8, 12.6, 66.2] },
+    { "joint": "biceps_belly_L", "anchor": [2.9, 12.6, 53.5] },
+    { "joint": "forearm", "anchor": [1.6, 12.6, 37.5] }
+   ],
+   "shapes": [
+    {
+     "muscle_belly": {
+      "origin": [1.8, 12.6, 66.2],
+      "via": [[2.85, 12.6, 53.5]],
+      "insertion": [1.6, 12.6, 37.5],
+      "radius": [1.58, 1.24],
+      "peak_at": 0.45,
+      "tendon_ends": [0.14, 0.18],
+      "tendon_taper": [0.42, 0.35],
+      "belly_bulge": 0.52,
+      "heads": 2,
+      "head_split": [0.68, 0.16],
+      "steps": "muscle_steps",
+      "segments": "muscle_seg",
+      "up": [1.0, 0.0, 0.0]
+     }
+    }
+   ]
+  },
+  {
+   "name": "triceps_brachii_L",
+   "material": "striated_muscle",
+   "attachment": "upper_arm",
+   "span_tendons": [0.12, 0.18],
+   "span_chain": [
+    { "joint": "upper_arm", "anchor": [-1.8, 12.6, 65.5] },
+    { "joint": "triceps_belly_L", "anchor": [-2.85, 12.6, 54.5] },
+    { "joint": "forearm", "anchor": [-1.7, 12.6, 40.2] }
+   ],
+   "shapes": [
+    {
+     "tint": [0.92, 0.88, 0.88],
+     "muscle_belly": {
+      "origin": [-1.8, 12.6, 65.5],
+      "via": [[-2.8, 12.6, 54.5]],
+      "insertion": [-1.7, 12.6, 40.2],
+      "radius": [1.65, 1.22],
+      "peak_at": 0.40,
+      "tendon_ends": [0.12, 0.24],
+      "tendon_taper": [0.46, 0.38],
+      "belly_bulge": 0.46,
+      "heads": 3,
+      "head_split": [0.62, 0.12],
+      "steps": "muscle_steps",
+      "segments": "muscle_seg",
+      "up": [-1.0, 0.0, 0.0]
+     }
+    }
+   ]
+  },
+  {
+   "name": "brachioradialis_L",
+   "material": "striated_muscle",
+   "attachment": "upper_arm",
+   "span_to": "forearm",
+   "span_anchors": [[1.1, 14.3, 45.8], [0.9, 13.8, 22.0]],
+   "span_tendons": [0.10, 0.32],
+   "shapes": [
+    {
+     "muscle_belly": {
+      "origin": [1.1, 14.3, 45.8],
+      "via": [[1.65, 14.5, 36.5]],
+      "insertion": [0.9, 13.8, 22.0],
+      "radius": [1.05, 0.86],
+      "peak_at": 0.30,
+      "tendon_ends": [0.08, 0.34],
+      "tendon_taper": [0.48, 0.30],
+      "belly_bulge": 0.48,
+      "steps": "muscle_steps",
+      "segments": "muscle_seg",
+      "up": [0.6, 0.8, 0.0]
+     }
+    }
+   ]
+  }
+ ],
+ "sockets": [
+  {
+   "name": "styloid_grip_L",
+   "attachment": "forearm",
+   "position": [0.0, 12.6, 19.5],
+   "description": "Distal wrist socket at the radial-ulnar styloid process."
+  }
+ ],
+ "rig": {
+  "joints": [
+   { "name": "root", "pivot": [0.0, 0.0, 0.0] },
+   { "name": "thorax", "parent": "root", "pivot": [0.0, 0.0, 56.0] },
+   {
+    "name": "upper_arm",
+    "parent": "thorax",
+    "pivot": [0.0, 12.6, 68.0],
+    "limits_deg": { "pitch": [-65.0, 35.0], "roll": [-20.0, 45.0] }
+   },
+   {
+    "name": "biceps_belly_L",
+    "parent": "upper_arm",
+    "pivot": [2.9, 12.6, 53.5],
+    "driven": {
+     "source": "forearm",
+     "axis": [0.0, 1.0, 0.0],
+     "angles_deg": [0.0, -62.0],
+     "offset": [1.15, 0.0, 1.25]
+    }
+   },
+   {
+    "name": "triceps_belly_L",
+    "parent": "upper_arm",
+    "pivot": [-2.85, 12.6, 54.5],
+    "driven": {
+     "source": "forearm",
+     "axis": [0.0, 1.0, 0.0],
+     "angles_deg": [0.0, -62.0],
+     "offset": [0.35, 0.0, -0.65]
+    }
+   },
+   {
+    "name": "forearm",
+    "parent": "upper_arm",
+    "pivot": [0.0, 12.6, 42.0],
+    "limits_deg": { "pitch": [-80.0, 15.0] }
+   }
+  ],
+  "allowed_overlaps": [
+   ["sternum_column", "thoracic_rib_arches"],
+   ["sternum_column", "pectoralis_major_L"],
+   ["thoracic_rib_arches", "pectoralis_major_L"],
+   ["thoracic_rib_arches", "serratus_myomeres"],
+   ["thoracic_rib_arches", "deltoid_cap_L"],
+   ["serratus_myomeres", "pectoralis_major_L"],
+   ["humerus_shaft", "pectoralis_major_L"],
+   ["humerus_shaft", "deltoid_cap_L"],
+   ["humerus_shaft", "biceps_brachii_L"],
+   ["humerus_shaft", "triceps_brachii_L"],
+   ["humerus_shaft", "brachioradialis_L"],
+   ["humerus_shaft", "forearm_radius_ulna"],
+   ["pectoralis_major_L", "deltoid_cap_L"],
+   ["pectoralis_major_L", "biceps_brachii_L"],
+   ["deltoid_cap_L", "biceps_brachii_L"],
+   ["deltoid_cap_L", "triceps_brachii_L"],
+   ["biceps_brachii_L", "brachioradialis_L"],
+   ["biceps_brachii_L", "forearm_radius_ulna"],
+   ["triceps_brachii_L", "brachioradialis_L"],
+   ["triceps_brachii_L", "forearm_radius_ulna"],
+   ["brachioradialis_L", "forearm_radius_ulna"]
+  ],
+  "clips": [
+   {
+    "name": "FLEX_STRIKE",
+    "fps": 24,
+    "frames": 24,
+    "looping": true,
+    "tracks": [
+     {
+      "joint": "upper_arm",
+      "axis": [0.0, 1.0, 0.0],
+      "keys": [[0, 0.0], [12, -22.0], [24, 0.0]]
+     },
+     {
+      "joint": "forearm",
+      "axis": [0.0, 1.0, 0.0],
+      "keys": [[0, 0.0], [12, -62.0], [24, 0.0]]
+     }
+    ],
+    "events": [
+     { "frame": 12, "name": "peak_contraction", "note": "Biceps belly reaches peak driven bulge." }
+    ]
+   },
+   {
+    "name": "GUARD_BRACE",
+    "fps": 24,
+    "frames": 20,
+    "looping": false,
+    "tracks": [
+     {
+      "joint": "thorax",
+      "axis": [0.0, 0.0, 1.0],
+      "keys": [[0, 0.0], [10, 8.0], [19, 6.0]]
+     },
+     {
+      "joint": "upper_arm",
+      "axis": [0.0, 1.0, 0.0],
+      "keys": [[0, 0.0], [10, -14.0], [19, -12.0]]
+     },
+     {
+      "joint": "forearm",
+      "axis": [0.0, 1.0, 0.0],
+      "keys": [[0, 0.0], [10, -48.0], [19, -44.0]]
+     }
+    ]
+   }
+  ]
+ }
+}

@@ -15,8 +15,9 @@ use armature_geometry::sweep::{
     profile_beveled_rect, profile_rect, profile_rounded_rect, sweep_capped, sweep_closed_loop,
 };
 use armature_geometry::{
-    fascicle_bundle, lathe_shell, lathe_solid, merge_meshes, profile_circle, profile_ellipse,
-    surface_scatter, FascicleSpec, ScatterMotif, SurfaceScatterSpec,
+    fascicle_bundle, lathe_shell, lathe_solid, merge_meshes, muscle_belly, muscle_sheet,
+    profile_circle, profile_ellipse, surface_scatter, FascicleSpec, MuscleBellySpec,
+    MuscleSheetSpec, ScatterMotif, SurfaceScatterSpec,
 };
 use armature_rig::{
     enforce_quat_track_sign_continuity, quat_from_axis_angle, AnimationSet, BindingMode, ClipDef,
@@ -38,6 +39,8 @@ type Obj = BTreeMap<String, JsonValue>;
 
 #[cfg(test)]
 mod modeling_frame_tests;
+#[cfg(test)]
+mod musculature_tests;
 
 /// Everything the CLI needs from a rig-capable source.
 pub type RigBundle = (Scene, RigSpec, ValidatedRig, SceneBindings, AnimationSet);
@@ -250,6 +253,36 @@ pub enum ShapeKind {
         segments: Count,
         motif: ScatterMotif,
     },
+    MuscleBelly {
+        origin: Vec3,
+        insertion: Vec3,
+        via: Vec<Vec3>,
+        radii: [f32; 2],
+        peak_at: f32,
+        tendon_ends: [f32; 2],
+        tendon_taper: [f32; 2],
+        belly_bulge: f32,
+        arch: f32,
+        heads: usize,
+        head_split: [f32; 2],
+        inscriptions: usize,
+        inscription_depth: f32,
+        steps: Count,
+        segments: Count,
+        up: Vec3,
+    },
+    MuscleSheet {
+        origin_line: Vec<Vec3>,
+        insertion_line: Vec<Vec3>,
+        thickness: [f32; 2],
+        peak_at: f32,
+        arch: f32,
+        lobes: usize,
+        groove_depth: f32,
+        steps: Count,
+        across: Count,
+        outward: Option<Vec3>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -264,6 +297,28 @@ pub enum Copies {
     },
     /// One copy per offset.
     Translate(Vec<Vec3>),
+    /// Reflect across plane `(origin, normal)` with automatic triangle winding correction.
+    Mirror {
+        origin: Vec3,
+        normal: Vec3,
+        keep_original: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpanStationSpec {
+    pub joint: String,
+    pub anchor: Option<Vec3>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DrivenJointSpec {
+    pub source: String,
+    pub axis: Vec3,
+    pub angles_deg: [f32; 2],
+    pub offset: Vec3,
+    pub rotate_axis: Option<Vec3>,
+    pub rotate_deg: f32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -294,6 +349,10 @@ pub struct PartSpec {
     pub span_to: Option<String>,
     /// Optional world-space `[origin_anchor, insertion_anchor]` overriding joint pivots for weight ramp.
     pub span_anchors: Option<[Vec3; 2]>,
+    /// Optional `[origin_frac, insertion_frac]` (`0.0..=0.45`) locking inextensible tendon ends to `1.0` weight.
+    pub span_tendons: Option<[f32; 2]>,
+    /// Optional multi-joint `(joint, anchor)` polyline chain (`2..=16` stations) for multi-segment musculature.
+    pub span_chain: Option<Vec<SpanStationSpec>>,
     pub shapes: Vec<Shape>,
 }
 
@@ -324,6 +383,7 @@ pub struct JointSpec {
     pub parent: Option<String>,
     pub pivot: Vec3,
     pub limits_deg: Option<JointLimitsDeg>,
+    pub driven: Option<DrivenJointSpec>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -596,6 +656,8 @@ fn parse_shape(v: &JsonValue, at: &str) -> Result<Shape, String> {
         "loft",
         "sweep",
         "fascicle_bundle",
+        "muscle_belly",
+        "muscle_sheet",
         "surface_scatter",
     ];
     let present: Vec<&str> = kinds
@@ -936,6 +998,144 @@ fn parse_shape(v: &JsonValue, at: &str) -> Result<Shape, String> {
                     .unwrap_or(Ok(default_up(axis_guess)))?,
             }
         }
+        "muscle_belly" => {
+            check_keys(
+                b,
+                &[
+                    "origin",
+                    "insertion",
+                    "via",
+                    "radius",
+                    "peak_at",
+                    "tendon_ends",
+                    "tendon_taper",
+                    "belly_bulge",
+                    "arch",
+                    "heads",
+                    "head_split",
+                    "inscriptions",
+                    "inscription_depth",
+                    "steps",
+                    "segments",
+                    "up",
+                ],
+                at,
+            )?;
+            let origin = vec3(req(b, "origin", at)?, &format!("{at}.origin"))?;
+            let insertion = vec3(req(b, "insertion", at)?, &format!("{at}.insertion"))?;
+            let via = match b.get("via") {
+                None => Vec::new(),
+                Some(vv) => point_list(vv, &format!("{at}.via"))?,
+            };
+            let r_val = req(b, "radius", at)?;
+            let radii = if r_val.as_arr().is_ok() {
+                pair(r_val, &format!("{at}.radius"))?
+            } else {
+                let r = num(r_val, &format!("{at}.radius"))?;
+                [r, r]
+            };
+            let heads = match b.get("heads") {
+                None => 1usize,
+                Some(hv) => match Count::parse(hv, &format!("{at}.heads"))? {
+                    Count::Lit(n) if (1..=4).contains(&n) => n,
+                    _ => return Err(format!("{at}.heads: expected an integer in 1..=4")),
+                },
+            };
+            let inscriptions = match b.get("inscriptions") {
+                None => 0usize,
+                Some(iv) => {
+                    let x = iv
+                        .as_f64()
+                        .map_err(|_| format!("{at}.inscriptions: expected an integer in 0..=8"))?;
+                    if x.fract() != 0.0 || !(0.0..=8.0).contains(&x) {
+                        return Err(format!("{at}.inscriptions: expected an integer in 0..=8"));
+                    }
+                    x as usize
+                }
+            };
+            let axis_guess = [
+                insertion[0] - origin[0],
+                insertion[1] - origin[1],
+                insertion[2] - origin[2],
+            ];
+            ShapeKind::MuscleBelly {
+                origin,
+                insertion,
+                via,
+                radii,
+                peak_at: optional_num(b, "peak_at", at, 0.50)?,
+                tendon_ends: b
+                    .get("tendon_ends")
+                    .map_or(Ok([0.12, 0.12]), |v| pair(v, &format!("{at}.tendon_ends")))?,
+                tendon_taper: b
+                    .get("tendon_taper")
+                    .map_or(Ok([0.42, 0.38]), |v| pair(v, &format!("{at}.tendon_taper")))?,
+                belly_bulge: optional_num(b, "belly_bulge", at, 0.45)?,
+                arch: optional_num(b, "arch", at, 0.0)?,
+                heads,
+                head_split: b
+                    .get("head_split")
+                    .map_or(Ok([0.0, 0.0]), |v| pair(v, &format!("{at}.head_split")))?,
+                inscriptions,
+                inscription_depth: optional_num(b, "inscription_depth", at, 0.24)?,
+                steps: count_or("steps", 20)?,
+                segments: count_or("segments", 14)?,
+                up: b
+                    .get("up")
+                    .map(|u| vec3(u, &format!("{at}.up")))
+                    .unwrap_or(Ok(default_up(axis_guess)))?,
+            }
+        }
+        "muscle_sheet" => {
+            check_keys(
+                b,
+                &[
+                    "origin_line",
+                    "insertion_line",
+                    "thickness",
+                    "peak_at",
+                    "arch",
+                    "lobes",
+                    "groove_depth",
+                    "steps",
+                    "across",
+                    "outward",
+                ],
+                at,
+            )?;
+            let t_val = req(b, "thickness", at)?;
+            let thickness = if t_val.as_arr().is_ok() {
+                pair(t_val, &format!("{at}.thickness"))?
+            } else {
+                let t = num(t_val, &format!("{at}.thickness"))?;
+                [t * 0.45, t]
+            };
+            let lobes = match b.get("lobes") {
+                None => 4usize,
+                Some(lv) => match Count::parse(lv, &format!("{at}.lobes"))? {
+                    Count::Lit(n) if (1..=24).contains(&n) => n,
+                    _ => return Err(format!("{at}.lobes: expected an integer in 1..=24")),
+                },
+            };
+            ShapeKind::MuscleSheet {
+                origin_line: point_list(req(b, "origin_line", at)?, &format!("{at}.origin_line"))?,
+                insertion_line: point_list(
+                    req(b, "insertion_line", at)?,
+                    &format!("{at}.insertion_line"),
+                )?,
+                thickness,
+                peak_at: optional_num(b, "peak_at", at, 0.45)?,
+                arch: optional_num(b, "arch", at, 0.0)?,
+                lobes,
+                groove_depth: optional_num(b, "groove_depth", at, 0.32)?,
+                steps: count_or("steps", 10)?,
+                across: count_or("across", 12)?,
+                outward: b
+                    .get("outward")
+                    .map(|v| vec3(v, &format!("{at}.outward")))
+                    .transpose()?,
+            }
+        }
         _ => {
             check_keys(
                 b,
@@ -1046,8 +1246,32 @@ fn parse_shape(v: &JsonValue, at: &str) -> Result<Shape, String> {
                     return Err(format!("{at}.translate: expected 1..=512 offsets"));
                 }
                 Some(Copies::Translate(offs))
+            } else if let Some(m) = co.get("mirror") {
+                check_keys(co, &["mirror"], &at)?;
+                let at = format!("{at}.mirror");
+                let mo = obj(m, &at)?;
+                check_keys(mo, &["origin", "normal", "keep_original"], &at)?;
+                let origin = mo
+                    .get("origin")
+                    .map_or(Ok([0.0, 0.0, 0.0]), |v| vec3(v, &format!("{at}.origin")))?;
+                let normal = mo
+                    .get("normal")
+                    .map_or(Ok([0.0, 1.0, 0.0]), |v| vec3(v, &format!("{at}.normal")))?;
+                let n_len = armature_core::dot(normal, normal).sqrt();
+                if !n_len.is_finite() || n_len <= 1e-6 {
+                    return Err(format!("{at}.normal: expected a nonzero plane normal"));
+                }
+                let keep_original = mo.get("keep_original").map_or(Ok(true), |v| {
+                    v.as_bool()
+                        .map_err(|_| format!("{at}.keep_original: expected true/false"))
+                })?;
+                Some(Copies::Mirror {
+                    origin,
+                    normal,
+                    keep_original,
+                })
             } else {
-                return Err(format!("{at}: expected 'rotate' or 'translate'"));
+                return Err(format!("{at}: expected 'rotate', 'translate', or 'mirror'"));
             }
         }
     };
@@ -1148,11 +1372,30 @@ impl ModelingFrame {
                 via,
                 up,
                 ..
+            }
+            | ShapeKind::MuscleBelly {
+                origin,
+                insertion,
+                via,
+                up,
+                ..
             } => {
                 point(origin);
                 point(insertion);
                 via.iter_mut().for_each(point);
                 direction(up);
+            }
+            ShapeKind::MuscleSheet {
+                origin_line,
+                insertion_line,
+                outward,
+                ..
+            } => {
+                origin_line.iter_mut().for_each(point);
+                insertion_line.iter_mut().for_each(point);
+                if let Some(out_dir) = outward {
+                    direction(out_dir);
+                }
             }
             ShapeKind::SurfaceScatter { .. } => {
                 return Err("surface_scatter uses world-space host geometry and cannot use a modeling frame".into());
@@ -1163,6 +1406,10 @@ impl ModelingFrame {
             Some(Copies::Rotate { origin, axis, .. }) => {
                 point(origin);
                 direction(axis);
+            }
+            Some(Copies::Mirror { origin, normal, .. }) => {
+                point(origin);
+                direction(normal);
             }
             None => {}
         }
@@ -1230,7 +1477,11 @@ fn parse_rig(v: &JsonValue, frames: &BTreeMap<String, ModelingFrame>) -> Result<
         .map(|(i, j)| {
             let at = format!("rig.joints[{i}]");
             let jo = obj(j, &at)?;
-            check_keys(jo, &["name", "parent", "pivot", "limits_deg", "frame"], &at)?;
+            check_keys(
+                jo,
+                &["name", "parent", "pivot", "limits_deg", "driven", "frame"],
+                &at,
+            )?;
             let name = string(req(jo, "name", &at)?, &at)?;
             identifier(&name, &at)?;
             let limits_deg = match jo.get("limits_deg") {
@@ -1249,11 +1500,89 @@ fn parse_rig(v: &JsonValue, frames: &BTreeMap<String, ModelingFrame>) -> Result<
             };
             let pivot = vec3(req(jo, "pivot", &at)?, &at)?;
             let frame = modeling_frame(jo, frames, &at)?;
+            let driven = match jo.get("driven") {
+                None => None,
+                Some(dv) => {
+                    let dat = format!("{at}.driven");
+                    let d = obj(dv, &dat)?;
+                    check_keys(
+                        d,
+                        &[
+                            "source",
+                            "axis",
+                            "angles_deg",
+                            "offset",
+                            "rotate_axis",
+                            "rotate_deg",
+                        ],
+                        &dat,
+                    )?;
+                    let source = string(req(d, "source", &dat)?, &format!("{dat}.source"))?;
+                    identifier(&source, &format!("{dat}.source"))?;
+                    if source == name {
+                        return Err(format!("{dat}.source: a joint cannot drive itself"));
+                    }
+                    let mut axis = vec3(req(d, "axis", &dat)?, &format!("{dat}.axis"))?;
+                    let angles_deg =
+                        pair(req(d, "angles_deg", &dat)?, &format!("{dat}.angles_deg"))?;
+                    if (angles_deg[1] - angles_deg[0]).abs() <= 1e-4 {
+                        return Err(format!(
+                            "{dat}.angles_deg: start and peak angles must differ"
+                        ));
+                    }
+                    let mut offset = d
+                        .get("offset")
+                        .map_or(Ok([0.0, 0.0, 0.0]), |v| vec3(v, &format!("{dat}.offset")))?;
+                    let mut rotate_axis = d
+                        .get("rotate_axis")
+                        .map(|v| vec3(v, &format!("{dat}.rotate_axis")))
+                        .transpose()?;
+                    let rotate_deg = optional_num(d, "rotate_deg", &dat, 0.0)?;
+                    if rotate_deg.abs() > 1e-6 && rotate_axis.is_none() {
+                        return Err(format!(
+                            "{dat}.rotate_deg: non-zero rotate_deg requires 'rotate_axis'"
+                        ));
+                    }
+                    if let Some(f) = frame {
+                        axis = f.direction(axis);
+                        offset = f.direction(offset);
+                        rotate_axis = rotate_axis.map(|ra| f.direction(ra));
+                    }
+                    let ax_len = armature_core::dot(axis, axis).sqrt();
+                    if !ax_len.is_finite() || ax_len <= 1e-6 {
+                        return Err(format!("{dat}.axis: expected a nonzero direction"));
+                    }
+                    axis = axis.map(|c| c / ax_len);
+                    if let Some(ra) = rotate_axis {
+                        let r_len = armature_core::dot(ra, ra).sqrt();
+                        if !r_len.is_finite() || r_len <= 1e-6 {
+                            return Err(format!("{dat}.rotate_axis: expected a nonzero direction"));
+                        }
+                        rotate_axis = Some(ra.map(|c| c / r_len));
+                    }
+                    let has_off = armature_core::dot(offset, offset) > 1e-12;
+                    let has_rot = rotate_axis.is_some() && rotate_deg.abs() > 1e-6;
+                    if !has_off && !has_rot {
+                        return Err(format!(
+                            "{dat}: provide a non-zero 'offset' or 'rotate_deg'"
+                        ));
+                    }
+                    Some(DrivenJointSpec {
+                        source,
+                        axis,
+                        angles_deg,
+                        offset,
+                        rotate_axis,
+                        rotate_deg,
+                    })
+                }
+            };
             Ok(JointSpec {
                 name,
                 parent: jo.get("parent").map(|p| string(p, &at)).transpose()?,
                 pivot: frame.map_or(pivot, |frame| frame.point(pivot)),
                 limits_deg,
+                driven,
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -1525,6 +1854,8 @@ impl Recipe {
                     "attachment",
                     "span_to",
                     "span_anchors",
+                    "span_tendons",
+                    "span_chain",
                     "frame",
                     "shapes",
                 ],
@@ -1595,6 +1926,62 @@ impl Recipe {
                     ])
                 }
             };
+            let mut span_chain = match po.get("span_chain") {
+                None => None,
+                Some(cv) => {
+                    let cat = format!("{at}.span_chain");
+                    if span_to.is_some() {
+                        return Err(format!(
+                            "{cat}: use either 'span_to' or 'span_chain', not both"
+                        ));
+                    }
+                    if role == Role::ShaderProxy {
+                        return Err(format!(
+                            "{cat}: shader_proxy parts must remain rigidly attached"
+                        ));
+                    }
+                    let ca = arr(cv, &cat)?;
+                    if !(2..=16).contains(&ca.len()) {
+                        return Err(format!("{cat}: expected 2..=16 chain stations"));
+                    }
+                    let mut chain = Vec::with_capacity(ca.len());
+                    for (si, st_v) in ca.iter().enumerate() {
+                        let sat = format!("{cat}[{si}]");
+                        let so = obj(st_v, &sat)?;
+                        check_keys(so, &["joint", "anchor"], &sat)?;
+                        let jn = string(req(so, "joint", &sat)?, &format!("{sat}.joint"))?;
+                        identifier(&jn, &format!("{sat}.joint"))?;
+                        let anchor = so
+                            .get("anchor")
+                            .map(|av| vec3(av, &format!("{sat}.anchor")))
+                            .transpose()?;
+                        chain.push(SpanStationSpec { joint: jn, anchor });
+                    }
+                    if chain.windows(2).any(|w| w[0].joint == w[1].joint) {
+                        return Err(format!(
+                            "{cat}: consecutive stations must name distinct joints"
+                        ));
+                    }
+                    Some(chain)
+                }
+            };
+            let span_tendons = match po.get("span_tendons") {
+                None => None,
+                Some(tv) => {
+                    let tat = format!("{at}.span_tendons");
+                    if span_to.is_none() && span_chain.is_none() {
+                        return Err(format!("{tat}: requires 'span_to' or 'span_chain'"));
+                    }
+                    let [f0, f1] = pair(tv, &tat)?;
+                    if !(0.0..=0.45).contains(&f0) || !(0.0..=0.45).contains(&f1) || f0 + f1 > 0.85
+                    {
+                        return Err(format!(
+                            "{tat}: expected [origin_frac, insertion_frac] in 0.0..=0.45 with sum <= 0.85"
+                        ));
+                    }
+                    Some([f0, f1])
+                }
+            };
             let mut span_anchors = span_anchors;
             if let Some(frame) = modeling_frame(po, &frames, &at)? {
                 for (i, shape) in shapes.iter_mut().enumerate() {
@@ -1605,6 +1992,13 @@ impl Recipe {
                 if let Some(points) = &mut span_anchors {
                     *points = points.map(|p| frame.point(p));
                 }
+                if let Some(chain) = &mut span_chain {
+                    for st in chain {
+                        if let Some(anc) = &mut st.anchor {
+                            *anc = frame.point(*anc);
+                        }
+                    }
+                }
             }
             parts.push(PartSpec {
                 name: pname,
@@ -1613,6 +2007,8 @@ impl Recipe {
                 attachment,
                 span_to,
                 span_anchors,
+                span_tendons,
+                span_chain,
                 shapes,
             });
         }
@@ -1785,9 +2181,16 @@ impl Recipe {
                     }
                     ShapeKind::FascicleBundle {
                         steps, segments, ..
+                    }
+                    | ShapeKind::MuscleBelly {
+                        steps, segments, ..
                     } => {
                         note(steps);
                         note(segments);
+                    }
+                    ShapeKind::MuscleSheet { steps, across, .. } => {
+                        note(steps);
+                        note(across);
                     }
                     ShapeKind::SurfaceScatter { segments, .. } => {
                         note(segments);
@@ -2048,6 +2451,70 @@ impl Recipe {
                 },
                 master,
             )?,
+            ShapeKind::MuscleBelly {
+                origin,
+                insertion,
+                via,
+                radii,
+                peak_at,
+                tendon_ends,
+                tendon_taper,
+                belly_bulge,
+                arch,
+                heads,
+                head_split,
+                inscriptions,
+                inscription_depth,
+                steps,
+                segments,
+                up,
+            } => muscle_belly(
+                &MuscleBellySpec {
+                    origin: *origin,
+                    insertion: *insertion,
+                    via: via.clone(),
+                    radii: *radii,
+                    peak_at: *peak_at,
+                    tendon_ends: *tendon_ends,
+                    tendon_taper: *tendon_taper,
+                    belly_bulge: *belly_bulge,
+                    arch: *arch,
+                    heads: *heads,
+                    head_split: *head_split,
+                    inscriptions: *inscriptions,
+                    inscription_depth: *inscription_depth,
+                    steps: self.count(steps, master),
+                    ring_segments: self.count(segments, master),
+                    up_hint: *up,
+                },
+                master,
+            )?,
+            ShapeKind::MuscleSheet {
+                origin_line,
+                insertion_line,
+                thickness,
+                peak_at,
+                arch,
+                lobes,
+                groove_depth,
+                steps,
+                across,
+                outward,
+            } => muscle_sheet(
+                &MuscleSheetSpec {
+                    origin_line: origin_line.clone(),
+                    insertion_line: insertion_line.clone(),
+                    thickness: *thickness,
+                    peak_at: *peak_at,
+                    arch: *arch,
+                    lobes: *lobes,
+                    groove_depth: *groove_depth,
+                    steps: self.count(steps, master),
+                    across: self.count(across, master),
+                    outward_hint: *outward,
+                },
+                master,
+            )?,
             ShapeKind::SurfaceScatter {
                 on_parts,
                 seed,
@@ -2125,6 +2592,34 @@ impl Recipe {
                     });
                 }
                 out
+            }
+            Some(Copies::Mirror {
+                origin,
+                normal,
+                keep_original,
+            }) => {
+                let n_len = armature_core::dot(*normal, *normal).sqrt();
+                if !n_len.is_finite() || n_len <= 1e-6 {
+                    return Err("mirror copy has a degenerate normal".into());
+                }
+                let n = normal.map(|c| c / n_len);
+                let reflected = Mesh {
+                    positions: mesh
+                        .positions
+                        .iter()
+                        .map(|p| {
+                            let rel = [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]];
+                            let d2 = 2.0 * armature_core::dot(rel, n);
+                            [p[0] - d2 * n[0], p[1] - d2 * n[1], p[2] - d2 * n[2]]
+                        })
+                        .collect(),
+                    triangles: mesh.triangles.iter().map(|&[a, b, c]| [a, c, b]).collect(),
+                };
+                if *keep_original {
+                    vec![mesh, reflected]
+                } else {
+                    vec![reflected]
+                }
             }
         };
         Ok((meshes, panel_face_count))
@@ -2267,7 +2762,9 @@ impl Recipe {
                         .any(|pane| {
                             pane.attachment != p.attachment
                                 || pane.span_to.is_some()
+                                || pane.span_chain.is_some()
                                 || p.span_to.is_some()
+                                || p.span_chain.is_some()
                         })
                     {
                         return Err(format!("part '{}' shape {i}: a came network and its panes must share one rigid attachment", p.name));
@@ -2381,13 +2878,68 @@ impl Recipe {
             allowed_overlap_pairs: rig.allowed_overlaps.clone(),
         };
         spec.attach_world_sockets(&self.sockets, limits)?;
+        for j in &rig.joints {
+            if let Some(ref drv) = j.driven {
+                let Some(&source_idx) = index.get(&drv.source) else {
+                    return Err(format!(
+                        "rig.joints: '{}' driven source '{}' does not match any joint in rig '{}'",
+                        j.name, drv.source, self.name
+                    ));
+                };
+                if rig.joints[source_idx].driven.is_some() {
+                    return Err(format!(
+                        "rig.joints: '{}' driven source '{}' must be an authored joint",
+                        j.name, drv.source
+                    ));
+                }
+            }
+        }
         let vrig = spec.validate(limits)?;
         let bindings = self.bindings_for_scene(&scene, &vrig)?;
         bindings.validate(&scene, &vrig, limits)?;
 
+        if rig.clips.is_empty() || rig.clips.len() > limits.max_clips {
+            return Err(format!(
+                "clip count {} outside 1..={}",
+                rig.clips.len(),
+                limits.max_clips
+            ));
+        }
+        let driven_count = rig
+            .joints
+            .iter()
+            .filter(|joint| joint.driven.is_some())
+            .count();
+        let mut sampled_bytes = 0usize;
+        for clip in &rig.clips {
+            let frames = clip.frames as usize;
+            if frames < 2 || frames > limits.max_frames_per_clip {
+                return Err(format!(
+                    "clip '{}': sample_count {} outside 2..={}",
+                    clip.name, frames, limits.max_frames_per_clip
+                ));
+            }
+            let channels = clip
+                .tracks
+                .len()
+                .saturating_add(driven_count)
+                .min(rig.joints.len());
+            // Each channel can have a time, translation, and quaternion per sample.
+            sampled_bytes = sampled_bytes.saturating_add(
+                frames
+                    .saturating_mul(channels)
+                    .saturating_mul(std::mem::size_of::<f32>() * 8),
+            );
+            if sampled_bytes > limits.max_working_bytes {
+                return Err(
+                    "sampled recipe animation exceeds the rig working memory budget".into(),
+                );
+            }
+        }
+
         let mut clips = Vec::with_capacity(rig.clips.len());
         for c in &rig.clips {
-            clips.push(self.sample_clip(c, &spec, &index)?);
+            clips.push(self.sample_clip(c, &rig.joints, &spec, &index)?);
         }
         let anims = AnimationSet {
             schema: ANIMATION_SCHEMA_V01.into(),
@@ -2399,9 +2951,11 @@ impl Recipe {
         Ok((scene, spec, vrig, bindings, anims))
     }
 
-    /// Returns true if any part in this recipe uses 2-bone `span_to` LBS skinning.
+    /// Returns true if any part in this recipe uses `span_to` or `span_chain` LBS skinning.
     pub fn has_weighted_spans(&self) -> bool {
-        self.parts.iter().any(|p| p.span_to.is_some())
+        self.parts
+            .iter()
+            .any(|p| p.span_to.is_some() || p.span_chain.is_some())
     }
 
     /// Synthesize deterministic `SceneBindings` (rigid parts + optional 2-bone Hermite `span_to`
@@ -2459,14 +3013,105 @@ impl Recipe {
                         sp.name, ps.attachment, span_name
                     ));
                 }
+                let [tf0, tf1] = ps.span_tendons.unwrap_or([0.0, 0.0]);
                 let mut vweights = Vec::with_capacity(sp.mesh.positions.len());
                 for &pos in &sp.mesh.positions {
                     let rel = [pos[0] - a0[0], pos[1] - a0[1], pos[2] - a0[2]];
-                    let t = ((rel[0] * axis[0] + rel[1] * axis[1] + rel[2] * axis[2]) / len_sq)
+                    let t_raw = ((rel[0] * axis[0] + rel[1] * axis[1] + rel[2] * axis[2]) / len_sq)
                         .clamp(0.0, 1.0);
+                    let t = remap_tendon_span(t_raw, tf0, tf1);
                     let w1 = t * t * (3.0 - 2.0 * t);
                     let w0 = 1.0 - w1;
                     vweights.push(VertexWeights::from_influences(&[(j0, w0), (j1, w1)], nj)?);
+                }
+                out_parts.push(PartBinding {
+                    part_name: sp.name.clone(),
+                    role: sp.role,
+                    mode: BindingMode::Weighted {
+                        original_vertex_weights: vweights,
+                    },
+                });
+            } else if let Some(ref chain) = ps.span_chain {
+                let mut stations: Vec<(usize, Vec3)> = Vec::with_capacity(chain.len());
+                for st in chain {
+                    let &ji = vrig.joint_index_by_name.get(&st.joint).ok_or_else(|| {
+                        format!(
+                            "part '{}' span_chain joint '{}' does not match any joint in rig '{}'",
+                            sp.name, st.joint, self.name
+                        )
+                    })?;
+                    let anc = st.anchor.unwrap_or_else(|| {
+                        let m = &vrig.world_bind_matrices[ji].0;
+                        [m[12], m[13], m[14]]
+                    });
+                    stations.push((ji, anc));
+                }
+                let n_seg = stations.len() - 1;
+                let mut seg_lens = Vec::with_capacity(n_seg);
+                let mut cum_s = Vec::with_capacity(stations.len());
+                cum_s.push(0.0f32);
+                for k in 0..n_seg {
+                    let d = armature_core::sub(stations[k + 1].1, stations[k].1);
+                    let l = armature_core::dot(d, d).sqrt();
+                    if !l.is_finite() || l <= 1e-3 {
+                        return Err(format!(
+                            "part '{}': consecutive span_chain anchors at segment {k} coincide",
+                            sp.name
+                        ));
+                    }
+                    seg_lens.push(l);
+                    cum_s.push(cum_s[k] + l);
+                }
+                let total_len = *cum_s.last().unwrap();
+                let sigma2 = ((total_len / (n_seg as f32)) * 0.14).powi(2).max(1e-4);
+                let [tf0, tf1] = ps.span_tendons.unwrap_or([0.0, 0.0]);
+                let mut vweights = Vec::with_capacity(sp.mesh.positions.len());
+
+                for &pos in &sp.mesh.positions {
+                    let t_raw = if n_seg == 1 {
+                        let axis = armature_core::sub(stations[1].1, stations[0].1);
+                        let rel = armature_core::sub(pos, stations[0].1);
+                        (armature_core::dot(rel, axis) / (seg_lens[0] * seg_lens[0]))
+                            .clamp(0.0, 1.0)
+                    } else {
+                        let mut num_s = 0.0f64;
+                        let mut den_w = 0.0f64;
+                        for k in 0..n_seg {
+                            let p0 = stations[k].1;
+                            let axis = armature_core::sub(stations[k + 1].1, p0);
+                            let l = seg_lens[k];
+                            let rel = armature_core::sub(pos, p0);
+                            let u_k = (armature_core::dot(rel, axis) / (l * l)).clamp(0.0, 1.0);
+                            let closest = [
+                                p0[0] + u_k * axis[0],
+                                p0[1] + u_k * axis[1],
+                                p0[2] + u_k * axis[2],
+                            ];
+                            let diff = armature_core::sub(pos, closest);
+                            let r2 = armature_core::dot(diff, diff);
+                            let inv = 1.0 / f64::from(r2 + sigma2);
+                            let w_seg = inv * inv * inv;
+                            let s_norm = f64::from((cum_s[k] + u_k * l) / total_len);
+                            num_s += w_seg * s_norm;
+                            den_w += w_seg;
+                        }
+                        ((num_s / den_w.max(1e-18)) as f32).clamp(0.0, 1.0)
+                    };
+                    let t_eff = remap_tendon_span(t_raw, tf0, tf1);
+                    let target_arc = t_eff * total_len;
+                    let mut seg_idx = 0usize;
+                    while seg_idx + 1 < n_seg && cum_s[seg_idx + 1] < target_arc {
+                        seg_idx += 1;
+                    }
+                    let u_loc = ((target_arc - cum_s[seg_idx]) / seg_lens[seg_idx]).clamp(0.0, 1.0);
+                    let w_next = u_loc * u_loc * (3.0 - 2.0 * u_loc);
+                    let w_curr = 1.0 - w_next;
+                    let j_curr = stations[seg_idx].0;
+                    let j_next = stations[seg_idx + 1].0;
+                    vweights.push(VertexWeights::from_influences(
+                        &[(j_curr, w_curr), (j_next, w_next)],
+                        nj,
+                    )?);
                 }
                 out_parts.push(PartBinding {
                     part_name: sp.name.clone(),
@@ -2499,6 +3144,7 @@ impl Recipe {
     fn sample_clip(
         &self,
         c: &ClipSpec,
+        joint_specs: &[JointSpec],
         spec: &RigSpec,
         index: &BTreeMap<String, usize>,
     ) -> Result<ClipDef, String> {
@@ -2508,6 +3154,9 @@ impl Recipe {
         }
         let mut channels = Vec::with_capacity(c.tracks.len());
         let mut seen = BTreeSet::new();
+        let mut sampled_axis_deg: BTreeMap<usize, (Vec3, Vec<f32>)> = BTreeMap::new();
+        let n = c.frames as usize;
+        let times_template: Vec<f32> = (0..n).map(|f| f as f32 / c.fps as f32).collect();
         for t in &c.tracks {
             let &ji = index
                 .get(&t.joint)
@@ -2515,24 +3164,31 @@ impl Recipe {
             if !seen.insert(ji) {
                 return Err(format!("{at}: joint '{}' has more than one track", t.joint));
             }
-            let n = c.frames as usize;
-            let times: Vec<f32> = (0..n).map(|f| f as f32 / c.fps as f32).collect();
+            let times = times_template.clone();
             let rest = spec.joints[ji].rest_local_translation;
             let rotations = if t.angle_keys.is_empty() {
                 None
             } else {
                 let axis = t.axis.unwrap();
-                let mut q: Vec<Quat> = (0..n)
-                    .map(|f| {
-                        quat_from_axis_angle(
-                            axis,
-                            interp(&t.angle_keys, f as f32, t.smooth, |a, b, s| a + s * (b - a))
-                                .to_radians(),
-                        )
-                    })
+                let degs: Vec<f32> = (0..n)
+                    .map(|f| interp(&t.angle_keys, f as f32, t.smooth, |a, b, s| a + s * (b - a)))
+                    .collect();
+                let mut q: Vec<Quat> = degs
+                    .iter()
+                    .map(|&deg| quat_from_axis_angle(axis, deg.to_radians()))
                     .collect::<Result<_, _>>()
                     .map_err(|e| format!("{at}: {e}"))?;
                 enforce_quat_track_sign_continuity(&mut q);
+                if joint_specs
+                    .iter()
+                    .any(|j| j.driven.as_ref().is_some_and(|drv| drv.source == t.joint))
+                {
+                    let ax_len = armature_core::dot(axis, axis).sqrt();
+                    if !ax_len.is_finite() || ax_len <= 1e-12 {
+                        return Err(format!("{at}: invalid driver track axis on '{}'", t.joint));
+                    }
+                    sampled_axis_deg.insert(ji, (axis.map(|v| v / ax_len), degs));
+                }
                 Some(q)
             };
             let translations = if t.offset_keys.is_empty() {
@@ -2561,6 +3217,68 @@ impl Recipe {
                 rotations,
             });
         }
+        // Synthesize channels for pose-driven muscle belly & helper joints (`rig.joints[].driven`)
+        // unless overridden by an explicit track in this clip:
+        for (ji, js) in joint_specs.iter().enumerate() {
+            let Some(ref drv) = js.driven else { continue };
+            if seen.contains(&ji) {
+                continue;
+            }
+            let src_idx = index[&drv.source];
+            let rest = spec.joints[ji].rest_local_translation;
+            let [a0, a1] = drv.angles_deg;
+            let span = a1 - a0;
+            let u_vals: Vec<f32> = (0..n)
+                .map(|f| {
+                    let theta = match sampled_axis_deg.get(&src_idx) {
+                        Some((src_ax, degs)) => degs[f] * armature_core::dot(*src_ax, drv.axis),
+                        None => 0.0,
+                    };
+                    let raw = ((theta - a0) / span).clamp(0.0, 1.0);
+                    raw * raw * (3.0 - 2.0 * raw)
+                })
+                .collect();
+
+            let translations = if armature_core::dot(drv.offset, drv.offset) > 1e-12 {
+                Some(
+                    u_vals
+                        .iter()
+                        .map(|&u| {
+                            [
+                                rest[0] + u * drv.offset[0],
+                                rest[1] + u * drv.offset[1],
+                                rest[2] + u * drv.offset[2],
+                            ]
+                        })
+                        .collect(),
+                )
+            } else {
+                None
+            };
+
+            let rotations = match drv.rotate_axis {
+                Some(rot_ax) if drv.rotate_deg.abs() > 1e-6 => {
+                    let mut q: Vec<Quat> = u_vals
+                        .iter()
+                        .map(|&u| quat_from_axis_angle(rot_ax, (u * drv.rotate_deg).to_radians()))
+                        .collect::<Result<_, _>>()
+                        .map_err(|e| format!("{at} driven '{}': {e}", js.name))?;
+                    enforce_quat_track_sign_continuity(&mut q);
+                    Some(q)
+                }
+                _ => None,
+            };
+
+            seen.insert(ji);
+            channels.push(JointChannel {
+                joint_index: ji,
+                joint_name: js.name.clone(),
+                times_sec: times_template.clone(),
+                translations,
+                rotations,
+            });
+        }
+
         channels.sort_by_key(|ch| ch.joint_index);
         Ok(ClipDef {
             name: c.name.clone(),
@@ -2570,6 +3288,18 @@ impl Recipe {
             channels,
             events: c.events.clone(),
         })
+    }
+}
+
+#[inline]
+fn remap_tendon_span(t_raw: f32, f0: f32, f1: f32) -> f32 {
+    let t = t_raw.clamp(0.0, 1.0);
+    if t <= f0 {
+        0.0
+    } else if t >= 1.0 - f1 {
+        1.0
+    } else {
+        ((t - f0) / (1.0 - f0 - f1).max(1e-5)).clamp(0.0, 1.0)
     }
 }
 

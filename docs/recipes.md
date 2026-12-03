@@ -21,7 +21,7 @@ The CLI loads the file once and then refers to the asset by the recipe's `name`,
 from one stage (`unwrap`, `bake`, `rig`, ...) match the next stage as long as you pass the same
 recipe. A recipe may not reuse a built-in fixture name.
 
-Three worked examples live in `examples/recipes/`:
+Four worked examples (plus focused feature studies) live in `examples/recipes/`:
 
 - `cage_lamp.json`: a caged bulkhead wall lamp (back box, turned fitter, hollow glass globe, swept
   wire cage, bent conduit, screws, a glow `shader_proxy`). It reproduces the hand-written Rust
@@ -30,6 +30,9 @@ Three worked examples live in `examples/recipes/`:
   failed `check-motion` (the lever tail passed 0.04 u from the box); moving the pivot out fixed it.
 - `fungal_limb.json`: an articulated shuttering limb driven by spanning `fascicle_bundle`
   musculature (`span_to` 2-bone LBS weights) and colonized via deterministic `surface_scatter`.
+- `ecorche_arm.json`: an anatomical mob forequarter and upper limb using `muscle_belly`,
+  `muscle_sheet`, bilateral `copies.mirror`, tendon-locked `span_chain` weights, and pose-driven
+  `biceps_belly_L` / `triceps_belly_L` flexion bulge joints.
 
 ## Conventions
 
@@ -134,6 +137,8 @@ picks a pattern from words in the material name:
 | `rubber`, `tar`, `bitumen`, `felt` | fine even grain |
 | `wood`, `timber`, `plank` | warped grain stripes |
 | `stone`, `brick`, `concrete`, `plaster`, `masonry` | speckle and mottling |
+| `striated_muscle` (exact base material name) | warped longitudinal myofibril bands with sarcomere cross-grain |
+| `sinew_tendon`, `ossified_bone` (exact base material names) | taut collagen fibrils with mineral micropores |
 | anything else | the original bronze brush pattern (`ceramic` and `cobalt` keep theirs) |
 
 ### Parts
@@ -147,12 +152,17 @@ picks a pattern from words in the material name:
 the lamp's glow). `attachment` defaults to `root`; when the recipe has a rig it must name a joint. Optional
 `span_to` (`"span_to": "forearm"`) and `span_anchors` (`[[x0, y0, z0], [x1, y1, z1]]`) assign
 smooth Hermite 2-bone LBS weights between `attachment` and `span_to` so spanning tendons and
-fascicle bellies stretch cleanly across joints (`surface` parts only). A part's shapes (and their
-copies) are merged into one mesh.
+fascicle bellies stretch cleanly across joints (`surface` parts only). For muscles crossing three or
+more joints (or routing through a pose-driven belly bulge joint), supply `"span_chain": [{"joint":
+"upper_arm", "anchor": [1.8, 12.6, 66.2]}, {"joint": "biceps_belly_L", "anchor": [2.9, 12.6, 53.5]},
+{"joint": "forearm", "anchor": [1.6, 12.6, 37.5]}]` (`2..=16` stations; omitted anchors default to
+joint rest pivots). Optional `"span_tendons": [origin_frac, insertion_frac]` (`0.0..=0.45` each)
+locks the proximal and distal tendon ends at `100%` bone weight so all elastic stretch concentrates
+in the fleshy mid-belly. A part's shapes (and their copies) are merged into one mesh.
 
 ### Shapes
 
-Each shape has exactly one of the six kinds below, plus optional `copies`.
+Each shape has exactly one of the kinds below, plus optional `copies`.
 
 **`lathe`**: a solid of revolution. `stations` are `[s, r]`: distance along `axis` from `origin`,
 and radius there; `s` must strictly increase and `r` must be positive.
@@ -214,6 +224,40 @@ core so `armature bake` transfers strand crevices and ambient occlusion onto the
                        "steps": "fascicle_steps", "segments": "fascicle_seg", "up": [1, 0, 0] } }
 ```
 
+**`muscle_belly`**: a sculpted skeletal muscle solid along a Catmull-Rom path (`origin`, optional
+`via`, `insertion`). `radius` is either one radius or `[width_u, thickness_v]` for strap vs deep
+bellies; `peak_at` (`0.15..=0.85`, default `0.50`) shifts peak mass proximally (calf, forearm) or
+distally; `tendon_ends` (`[orig, ins]`, default `[0.12, 0.12]`) and `tendon_taper` (`[0.42, 0.38]`)
+shape flattened aponeurotic tendon necks; `arch` bows along `+v_axis`; `heads` (`1..=4`) and
+`head_split` (`[origin_split, insertion_split]`) form bicipital/tricipital inter-head sulci; and
+`inscriptions` (`0..=8`) with `inscription_depth` carve transverse tendinous intersections (rectus
+abdominis, myomeres). Both detail levels emit one closed solid; `master` carves deeper septa and
+longitudinal myofibril striations for normal/AO baking.
+
+```json
+{ "muscle_belly": { "origin": [1.8, 12.6, 66.2], "via": [[2.85, 12.6, 53.5]],
+                    "insertion": [1.6, 12.6, 37.5], "radius": [1.58, 1.24],
+                    "peak_at": 0.45, "tendon_ends": [0.14, 0.18], "belly_bulge": 0.52,
+                    "heads": 2, "head_split": [0.68, 0.16],
+                    "steps": "muscle_steps", "segments": "muscle_seg", "up": [1, 0, 0] } }
+```
+
+**`muscle_sheet`**: a broad convergent, fan, or multipennate muscle sheet spanning from a skeletal
+`origin_line` (`2..=64` points, Catmull-Rom smoothed when 3+) to an `insertion_line` (`2..=64`
+points), such as pectoralis major, latissimus dorsi, trapezius, deltoid, gluteus maximus, or
+serratus digitations. `thickness` is `[edge_tendon, belly_peak]` (or one scalar); `peak_at`
+(`0.15..=0.85`) locates peak thickness; `arch` bows the sheet over underlying ribcages or joints
+along `outward` (optional orientation vector); and `lobes` (`1..=24`) with `groove_depth` sculpt
+radiating compartments (`master` adds high-frequency myofibril striations).
+
+```json
+{ "muscle_sheet": { "origin_line": [[2.2, 1.4, 69.2], [2.9, 1.3, 64.2], [2.5, 1.6, 54.5]],
+                    "insertion_line": [[1.5, 11.8, 64.2], [1.3, 11.9, 60.4]],
+                    "thickness": [0.34, 1.65], "peak_at": 0.42, "arch": 1.35,
+                    "outward": [1, 0.2, 0], "lobes": 4, "groove_depth": 0.36,
+                    "steps": "sheet_steps", "across": "sheet_across" } }
+```
+
 **`surface_scatter`**: deterministic `SplitMix64` area-weighted blue-noise colony growth seated
 onto one or more earlier parts (`on_parts`), filtered by `min_spacing`, `min_normal_up` against
 `growth_up`, and optional `bounds` (`[min_xyz, max_xyz]`). Sample anchors and random scales stay
@@ -255,10 +299,15 @@ gives `c + a cos t U + b sin t V`. Repeated points where items meet are merged.
 ```json
 "copies": { "rotate": { "axis": [1, 0, 0], "origin": [0, 0, 0], "count": 6, "start_deg": 30 } }
 "copies": { "translate": [[0, 0, 0], [0, -5.8, 0], [0, 0, -7.8]] }
+"copies": { "mirror": { "origin": [0, 0, 0], "normal": [0, 1, 0], "keep_original": true } }
 ```
 
 `rotate` makes `count` copies (`step_deg` defaults to `360 / count`); `translate` makes one copy
-per offset. The original is not kept separately, so include `[0, 0, 0]` or start at 0° to keep it.
+per offset (include `[0, 0, 0]` or start at 0° to keep the original). `mirror` reflects across the
+plane `(origin, normal)` (defaults `[0, 0, 0]` and sagittal `[0, 1, 0]`, `keep_original: true`),
+reversing triangle winding on the reflected copy so signed volume and panel region assignments stay
+valid. Copies share the same part and its skinning setup. Use separate parts for left and right
+limbs that need to follow different joints.
 
 ### Sockets
 
@@ -297,6 +346,12 @@ are bound rigidly to the joint named by their `attachment`.
 - `allowed_overlaps` lists part pairs that touch by design (a pin through a lever). Everything else
   must keep the motion audit's clearance (0.15 u at rest, 0.25 u while moving).
 - `limits_deg` is recorded in the rig contract for engines and tools; clips are not clamped to it.
+- Optional `driven` on a joint (`{"source": "forearm", "axis": [0, 1, 0], "angles_deg": [0, -62],
+  "offset": [1.15, 0, 1.25], "rotate_axis": [0, 1, 0], "rotate_deg": -10}`) automatically samples a
+  translation or rotation channel from a non-driven source joint's authored angle projected onto
+  `axis`. The source contributes zero degrees in a clip without a rotation track. An explicit
+  track on the helper overrides the generated channel for that clip. The resulting channels can
+  drive muscle bulges and reduce bending pinch in GLB 2.0 and IQM v2.
 
 ## Units
 

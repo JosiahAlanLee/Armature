@@ -353,11 +353,21 @@ pub enum MaterialFamily {
     Wood,
     /// Stone, brick, concrete, plaster: speckle plus mottling.
     Masonry,
+    /// Striated skeletal/mycelial muscle bellies: longitudinal myofibril bands plus cross-grain.
+    Muscle,
+    /// Tendon, sinew, fascia, bone, and chitin: taut collagen fibrils plus mineral micropores.
+    SinewBone,
 }
 
 impl MaterialFamily {
     pub fn from_name(name: &str) -> Option<Self> {
         let n = name.to_ascii_lowercase();
+        // Match explicit organic palette names, including their generated region and tint IDs.
+        match n.split("--").next() {
+            Some("striated_muscle") => return Some(Self::Muscle),
+            Some("sinew_tendon" | "ossified_bone") => return Some(Self::SinewBone),
+            _ => {}
+        }
         let has = |words: &[&str]| words.iter().any(|w| n.contains(w));
         if has(&["glass"]) {
             Some(Self::WiredGlass)
@@ -469,6 +479,24 @@ fn family_grain(family: MaterialFamily, u: f32, v: f32, seed: u32) -> f32 {
             let speck = periodic_value_noise(u, v, 64, seed) - 0.5;
             1.0 + 0.16 * periodic_fbm(u, v, 4, 3, seed ^ 0x2545) + 0.12 * speck
         }
+        MaterialFamily::Muscle => {
+            let warp = periodic_fbm(u, v, 3, 2, seed);
+            let fibers = (std::f32::consts::TAU * (16.0 * u + 1.15 * warp)).sin();
+            let sarcomere = (std::f32::consts::TAU * (28.0 * v + 0.65 * warp)).cos();
+            let mottle = periodic_fbm(u, v, 6, 3, seed ^ 0x6d75);
+            1.0 + 0.13 * fibers + 0.035 * sarcomere + 0.09 * mottle
+        }
+        MaterialFamily::SinewBone => {
+            let warp = periodic_fbm(u, v, 4, 2, seed);
+            let collagen = (std::f32::consts::TAU * (22.0 * u + 0.45 * warp)).cos();
+            let pore = periodic_value_noise(u, v, 56, seed ^ 0x426f);
+            let pores = if pore > 0.84 {
+                -0.18 * (pore - 0.84) / 0.16
+            } else {
+                0.0
+            };
+            1.0 + 0.08 * collagen + 0.12 * periodic_fbm(u, v, 5, 3, seed ^ 0x7369) + pores + 0.015
+        }
     }
 }
 
@@ -548,7 +576,18 @@ mod family_tile_tests {
             MaterialFamily::from_name("conduit_paint"),
             Some(MaterialFamily::Paint)
         );
-        for old in ["bronze", "ceramic", "cobalt", "sleeve_alloy", "void_proxy"] {
+        assert_eq!(
+            MaterialFamily::from_name("striated_muscle--variant-shadow"),
+            Some(MaterialFamily::Muscle)
+        );
+        for old in [
+            "bronze",
+            "ceramic",
+            "cobalt",
+            "sleeve_alloy",
+            "void_proxy",
+            "arm_tendon",
+        ] {
             assert_eq!(MaterialFamily::from_name(old), None, "{old}");
         }
     }
@@ -562,6 +601,9 @@ mod family_tile_tests {
             "rubber_gasket",
             "oak_plank",
             "brick",
+            "striated_muscle",
+            "sinew_tendon",
+            "ossified_bone",
         ] {
             let a = synthesize_seamless_material_tile(name, [0.3, 0.3, 0.3, 1.0], 128);
             let b = synthesize_seamless_material_tile(name, [0.3, 0.3, 0.3, 1.0], 128);
