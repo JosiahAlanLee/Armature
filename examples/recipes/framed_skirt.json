@@ -1,0 +1,35 @@
+{
+  "schema": "armature.recipe.v0.1",
+  "name": "framed_skirt",
+  "summary": "A diagonal glass leaf, its lead edging and its hinge share a modeling frame.",
+  "frames": {
+    "leaf": {"origin": [8, -2, 14], "x": [1, 1, 0], "up": [0, 0, 1]}
+  },
+  "materials": [
+    {"name": "glass", "base_color": [0.35, 0.14, 0.06]},
+    {"name": "lead", "base_color": [0.1, 0.09, 0.08], "metallic": 0.75}
+  ],
+  "parts": [
+    {
+      "name": "pane", "frame": "leaf", "attachment": "hinge", "material": "glass",
+      "shapes": [{"panel_shell": {
+        "boundary": [[0,-3,0],[0,-2,-7],[0,1,-10],[0,3,0]], "thickness": 0.3
+      }}]
+    },
+    {
+      "name": "came", "frame": "leaf", "attachment": "hinge", "material": "lead",
+      "shapes": [{"came_network": {"panels": ["pane"], "include_boundary": true, "normal": [1,0,0], "radius": 0.18}}]
+    }
+  ],
+  "rig": {
+    "joints": [
+      {"name": "root", "pivot": [0,0,0]},
+      {"name": "hinge", "parent": "root", "frame": "leaf", "pivot": [0,0,0]}
+    ],
+    "clips": [
+      {"name": "SWING", "fps": 24, "frames": 12, "looping": true, "tracks": [
+        {"joint": "hinge", "frame": "leaf", "axis": [0,1,0], "keys": [[0,0],[6,10],[12,0]]}
+      ]}
+    ]
+  }
+}

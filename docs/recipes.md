@@ -60,6 +60,56 @@ write a number (`"segments": 12`) or a detail key (`"segments": "ring"`); `game`
 define the same keys. `build`/`validate` use `game` unless `--master` is given; `compare` and `bake`
 use both.
 
+### Modeling frames
+
+Use a named rest-space frame to edit a pane, its came and its hinge together.
+For example, the following frame places the local X axis diagonally in the
+world XY plane, with local Z up.
+
+```json
+"frames": {
+  "leaf": {"origin": [8, -2, 14], "x": [1, 1, 0], "up": [0, 0, 1]}
+}
+```
+
+Set `"frame": "leaf"` on each part or socket and on the hinge joint. Shape
+coordinates and joint pivots in those entries are local to the frame. When a
+track's axis or translation keys are also local, set `frame` on the track
+itself. Frame axes are normalized and made orthogonal, with no scaling or
+reflection. Surface scatter continues to use world-space hosts.
+
+See [framed_skirt.json](../examples/recipes/framed_skirt.json). Change only
+its frame origin to move both pane and lead geometry with their hinge.
+
+### Reference overlays
+
+```sh
+armature reference examples/recipes/framed_skirt.json study.svg --sheet study.json
+armature reference examples/recipes/framed_skirt.json posed.svg --sheet study.json --clip SWING --frame 6
+```
+
+`study.json` supplies the paths, scale and alignment for two reference PNGs.
+`origin` is the image pixel corresponding to world origin, measured from
+the top-left. Front looks from +X with +Y to the right. Side looks from -Y
+with +X to the right. The SVG embeds both images and overlays visible
+model edges in cyan. Optional landmark lines connect a yellow reference point
+to a cyan model point. `joint` pins follow the evaluated joint in a posed
+overlay, or resolve to its recipe pivot in the rest overlay. Use `point`
+instead for a stationary model-space landmark.
+
+```json
+{
+  "front": {
+    "image": "front.png", "origin": [240, 540], "pixels_per_unit": 5,
+    "landmarks": [{"pixel": [230, 470], "joint": "hinge"}]
+  },
+  "side": {
+    "image": "side.png", "origin": [180, 540], "pixels_per_unit": 5,
+    "landmarks": [{"pixel": [220, 470], "point": [8, -2, 14]}]
+  }
+}
+```
+
 ### Materials
 
 ```json
