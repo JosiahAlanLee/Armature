@@ -1,3 +1,5 @@
+mod reference;
+
 use armature_core::{Limits, Role, Scene};
 use armature_export::{
     glb_with_unit_scale, verify_animated_glb_pose_reconstruction, AnimatedGlbInput,
@@ -42,6 +44,7 @@ Usage (<fixture> is a built-in fixture name or a path to a recipe .json; see doc
   armature build <fixture> <output.glb> [--master] [--proxies-only | --surfaces-only] [--surface <surface_dir>] [--metres | --unit-scale <map_units_per_unit>] [--max-memory-mib <mib>]
   armature sockets <fixture> <output.json>
   armature condition <fixture> <out_dir> [options]
+  armature reference <fixture> <output.svg> --sheet <reference.json> [--clip <name> --frame <n>]
   armature compare <fixture> <out_dir> [options]
   armature unwrap <fixture> <out_dir> [--size <px>] [--padding <px>] [--chart-merge-angle <deg>] [--master] [--max-memory-mib <mib>]
   armature bake <fixture> <out_dir> [--size <px>] [--uv <uv_dir>] [--ray-distance <u>] [--min-normal-cos <f>] [--no-ao] [--max-memory-mib <mib>]
@@ -1761,6 +1764,7 @@ pub(crate) fn run_args(args: &[String]) -> Result<(), String> {
     }
     let args = owned.as_slice();
     match args[0].as_str() {
+        "reference" => reference::run(&args[1..]),
         "condition" => {
             let parsed = parse_condition_cmd(&args[1..])?;
             let scene = build_validated_fixture(&parsed.fixture, parsed.master)?;

@@ -36,6 +36,9 @@ const MAX_COUNT: usize = 4096;
 
 type Obj = BTreeMap<String, JsonValue>;
 
+#[cfg(test)]
+mod modeling_frame_tests;
+
 /// Everything the CLI needs from a rig-capable source.
 pub type RigBundle = (Scene, RigSpec, ValidatedRig, SceneBindings, AnimationSet);
 
@@ -1027,7 +1030,151 @@ fn parse_detail(v: Option<&JsonValue>, which: &str) -> Result<BTreeMap<String, u
     Ok(out)
 }
 
-fn parse_rig(v: &JsonValue) -> Result<RigRecipe, String> {
+#[derive(Clone, Copy)]
+struct ModelingFrame {
+    origin: Vec3,
+    axes: [Vec3; 3],
+}
+
+impl ModelingFrame {
+    fn direction(self, [x, y, z]: Vec3) -> Vec3 {
+        std::array::from_fn(|i| self.axes[0][i] * x + self.axes[1][i] * y + self.axes[2][i] * z)
+    }
+
+    fn point(self, p: Vec3) -> Vec3 {
+        let d = self.direction(p);
+        std::array::from_fn(|i| self.origin[i] + d[i])
+    }
+
+    fn apply_shape(self, shape: &mut Shape) -> Result<(), String> {
+        let point = |p: &mut Vec3| *p = self.point(*p);
+        let direction = |v: &mut Vec3| *v = self.direction(*v);
+        match &mut shape.kind {
+            ShapeKind::PanelShell(panel) => {
+                panel.boundary.iter_mut().for_each(point);
+                if let Some(line) = &mut panel.midline {
+                    line.iter_mut().for_each(point);
+                }
+            }
+            ShapeKind::CameNetwork { source, normal, .. } => {
+                if let CameSource::Explicit(graph) = source {
+                    graph.vertices.iter_mut().for_each(point);
+                }
+                direction(normal);
+            }
+            ShapeKind::GuidedStrip { spec, .. } => {
+                spec.left.iter_mut().for_each(point);
+                spec.right.iter_mut().for_each(point);
+            }
+            ShapeKind::Lathe {
+                origin, axis, up, ..
+            }
+            | ShapeKind::LatheShell {
+                origin, axis, up, ..
+            } => {
+                point(origin);
+                direction(axis);
+                direction(up);
+            }
+            ShapeKind::Loft { sections, .. } => {
+                for section in sections {
+                    point(&mut section.origin);
+                    direction(&mut section.normal);
+                    direction(&mut section.up);
+                }
+            }
+            ShapeKind::Sweep { path, up, .. } => {
+                for item in path {
+                    match item {
+                        PathItem::At(p) => point(p),
+                        PathItem::Arc { centre, u, v, .. } => {
+                            point(centre);
+                            direction(u);
+                            direction(v);
+                        }
+                    }
+                }
+                direction(up);
+            }
+            ShapeKind::FascicleBundle {
+                origin,
+                insertion,
+                via,
+                up,
+                ..
+            } => {
+                point(origin);
+                point(insertion);
+                via.iter_mut().for_each(point);
+                direction(up);
+            }
+            ShapeKind::SurfaceScatter { .. } => {
+                return Err("surface_scatter uses world-space host geometry and cannot use a modeling frame".into());
+            }
+        }
+        match &mut shape.copies {
+            Some(Copies::Translate(offsets)) => offsets.iter_mut().for_each(direction),
+            Some(Copies::Rotate { origin, axis, .. }) => {
+                point(origin);
+                direction(axis);
+            }
+            None => {}
+        }
+        Ok(())
+    }
+}
+
+fn parse_frames(value: Option<&JsonValue>) -> Result<BTreeMap<String, ModelingFrame>, String> {
+    let Some(value) = value else {
+        return Ok(BTreeMap::new());
+    };
+    obj(value, "frames")?
+        .iter()
+        .map(|(name, value)| {
+            let at = format!("frames.{name}");
+            identifier(name, &at)?;
+            let o = obj(value, &at)?;
+            check_keys(o, &["origin", "x", "up"], &at)?;
+            let normalize = |v: Vec3| {
+                let length = armature_core::dot(v, v).sqrt();
+                (length.is_finite() && length > 1e-6).then(|| v.map(|v| v / length))
+            };
+            let x = normalize(vec3(req(o, "x", &at)?, &at)?)
+                .ok_or_else(|| format!("{at}.x: expected a nonzero direction"))?;
+            let up = normalize(vec3(req(o, "up", &at)?, &at)?)
+                .ok_or_else(|| format!("{at}.up: expected a nonzero direction"))?;
+            let y = normalize(armature_core::cross(up, x))
+                .ok_or_else(|| format!("{at}: x and up must not be parallel"))?;
+            let z = armature_core::cross(x, y);
+            Ok((
+                name.clone(),
+                ModelingFrame {
+                    origin: vec3(req(o, "origin", &at)?, &at)?,
+                    axes: [x, y, z],
+                },
+            ))
+        })
+        .collect()
+}
+
+fn modeling_frame(
+    object: &Obj,
+    frames: &BTreeMap<String, ModelingFrame>,
+    at: &str,
+) -> Result<Option<ModelingFrame>, String> {
+    object
+        .get("frame")
+        .map(|value| {
+            let name = string(value, &format!("{at}.frame"))?;
+            frames
+                .get(&name)
+                .copied()
+                .ok_or_else(|| format!("{at}.frame: unknown frame '{name}'"))
+        })
+        .transpose()
+}
+
+fn parse_rig(v: &JsonValue, frames: &BTreeMap<String, ModelingFrame>) -> Result<RigRecipe, String> {
     let at = "rig";
     let o = obj(v, at)?;
     check_keys(o, &["joints", "allowed_overlaps", "clips"], at)?;
@@ -1037,7 +1184,7 @@ fn parse_rig(v: &JsonValue) -> Result<RigRecipe, String> {
         .map(|(i, j)| {
             let at = format!("rig.joints[{i}]");
             let jo = obj(j, &at)?;
-            check_keys(jo, &["name", "parent", "pivot", "limits_deg"], &at)?;
+            check_keys(jo, &["name", "parent", "pivot", "limits_deg", "frame"], &at)?;
             let name = string(req(jo, "name", &at)?, &at)?;
             identifier(&name, &at)?;
             let limits_deg = match jo.get("limits_deg") {
@@ -1054,10 +1201,12 @@ fn parse_rig(v: &JsonValue) -> Result<RigRecipe, String> {
                     })
                 }
             };
+            let pivot = vec3(req(jo, "pivot", &at)?, &at)?;
+            let frame = modeling_frame(jo, frames, &at)?;
             Ok(JointSpec {
                 name,
                 parent: jo.get("parent").map(|p| string(p, &at)).transpose()?,
-                pivot: vec3(req(jo, "pivot", &at)?, &at)?,
+                pivot: frame.map_or(pivot, |frame| frame.point(pivot)),
                 limits_deg,
             })
         })
@@ -1102,7 +1251,11 @@ fn parse_rig(v: &JsonValue) -> Result<RigRecipe, String> {
                 .map(|(t, tr)| {
                     let at = format!("{at}.tracks[{t}]");
                     let to = obj(tr, &at)?;
-                    check_keys(to, &["joint", "axis", "keys", "offset_keys", "ease"], &at)?;
+                    check_keys(
+                        to,
+                        &["joint", "axis", "keys", "offset_keys", "ease", "frame"],
+                        &at,
+                    )?;
                     let keys = |k: &str| -> Result<Vec<(f32, JsonValue)>, String> {
                         match to.get(k) {
                             None => Ok(Vec::new()),
@@ -1124,11 +1277,17 @@ fn parse_rig(v: &JsonValue) -> Result<RigRecipe, String> {
                         .into_iter()
                         .map(|(f, v)| Ok((f, num(&v, &format!("{at}.keys"))?)))
                         .collect::<Result<Vec<_>, String>>()?;
-                    let offset_keys = keys("offset_keys")?
+                    let mut offset_keys = keys("offset_keys")?
                         .into_iter()
                         .map(|(f, v)| Ok((f, vec3(&v, &format!("{at}.offset_keys"))?)))
                         .collect::<Result<Vec<_>, String>>()?;
-                    let axis = to.get("axis").map(|a| vec3(a, &at)).transpose()?;
+                    let mut axis = to.get("axis").map(|a| vec3(a, &at)).transpose()?;
+                    if let Some(frame) = modeling_frame(to, frames, &at)? {
+                        axis = axis.map(|axis| frame.direction(axis));
+                        for (_, offset) in &mut offset_keys {
+                            *offset = frame.direction(*offset);
+                        }
+                    }
                     if angle_keys.is_empty() && offset_keys.is_empty() {
                         return Err(format!("{at}: needs 'keys' (with 'axis') or 'offset_keys'"));
                     }
@@ -1221,6 +1380,7 @@ impl Recipe {
                 "name",
                 "summary",
                 "detail",
+                "frames",
                 "materials",
                 "parts",
                 "sockets",
@@ -1305,6 +1465,7 @@ impl Recipe {
             return Err("materials: at least one material is required".into());
         }
 
+        let frames = parse_frames(o.get("frames"))?;
         let mut parts = Vec::new();
         for (i, p) in arr(req(o, "parts", "recipe")?, "parts")?.iter().enumerate() {
             let at = format!("parts[{i}]");
@@ -1318,6 +1479,7 @@ impl Recipe {
                     "attachment",
                     "span_to",
                     "span_anchors",
+                    "frame",
                     "shapes",
                 ],
                 &at,
@@ -1343,7 +1505,7 @@ impl Recipe {
                 .map(|a| string(a, &at))
                 .unwrap_or(Ok("root".to_string()))?;
             identifier(&attachment, &format!("{at}.attachment"))?;
-            let shapes = arr(req(po, "shapes", &at)?, &format!("{at}.shapes"))?
+            let mut shapes = arr(req(po, "shapes", &at)?, &format!("{at}.shapes"))?
                 .iter()
                 .enumerate()
                 .map(|(k, s)| parse_shape(s, &format!("{at}.shapes[{k}]")))
@@ -1387,6 +1549,17 @@ impl Recipe {
                     ])
                 }
             };
+            let mut span_anchors = span_anchors;
+            if let Some(frame) = modeling_frame(po, &frames, &at)? {
+                for (i, shape) in shapes.iter_mut().enumerate() {
+                    frame
+                        .apply_shape(shape)
+                        .map_err(|err| format!("{at}.shapes[{i}]: {err}"))?;
+                }
+                if let Some(points) = &mut span_anchors {
+                    *points = points.map(|p| frame.point(p));
+                }
+            }
             parts.push(PartSpec {
                 name: pname,
                 material,
@@ -1434,10 +1607,11 @@ impl Recipe {
                         "left",
                         "up",
                         "description",
+                        "frame",
                     ],
                     &at,
                 )?;
-                let sock = Socket {
+                let mut sock = Socket {
                     name: string(req(so, "name", &at)?, &at)?,
                     attachment: so
                         .get("attachment")
@@ -1461,11 +1635,20 @@ impl Recipe {
                         .map(|d| string(d, &at))
                         .unwrap_or(Ok(String::new()))?,
                 };
+                if let Some(frame) = modeling_frame(so, &frames, &at)? {
+                    sock.position = frame.point(sock.position);
+                    sock.forward = frame.direction(sock.forward);
+                    sock.left = frame.direction(sock.left);
+                    sock.up = frame.direction(sock.up);
+                }
                 sock.validate().map_err(|e| format!("{at}: {e}"))?;
                 sockets.push(sock);
             }
         }
-        let rig = o.get("rig").map(parse_rig).transpose()?;
+        let rig = o
+            .get("rig")
+            .map(|rig| parse_rig(rig, &frames))
+            .transpose()?;
         let r = Self {
             name,
             summary,
