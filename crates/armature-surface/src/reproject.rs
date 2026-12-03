@@ -120,6 +120,8 @@ pub struct ReprojectOutputs {
     pub seam_rgb_mae_after: f64,
     pub view_audits: Vec<ViewShadingAudit>,
     pub part_reports: Vec<PartReprojectReport>,
+    /// Covered texels indexed by material and then by CoverageClass.
+    pub material_coverage: Option<Vec<[usize; 6]>>,
 }
 
 /// Compute Pearson correlation between candidate foreground linear luminance and `max(0, N_cam · L)`
@@ -1013,6 +1015,19 @@ pub fn reproject_to_surface(
         .map(|&c| linear_to_srgb_rgb8(c))
         .collect();
     drop(linear_atlas);
+    let material_coverage = scene
+        .parts
+        .iter()
+        .any(|p| !p.face_materials.is_empty())
+        .then(|| {
+            let mut counts = vec![[0usize; 6]; scene.materials.len()];
+            for (&material, &class) in mat_owner.iter().zip(&coverage_class) {
+                if class != CoverageClass::Empty as u8 {
+                    counts[material as usize][class as usize] += 1;
+                }
+            }
+            counts
+        });
     drop(mat_owner);
     drop(seam_pairs);
     dilate_rgb8_within_charts(
@@ -1067,6 +1082,7 @@ pub fn reproject_to_surface(
         seam_rgb_mae_after: seam_mae_after,
         view_audits,
         part_reports,
+        material_coverage,
     })
 }
 
@@ -1527,6 +1543,15 @@ pub fn write_reproject_bundle(
         .map(|r| r.rejected_only_texels)
         .sum();
 
+    let material_coverage_json = reproj.material_coverage.as_ref().map_or_else(String::new, |counts| {
+        let rows = counts.iter().enumerate().filter(|(_, counts)| counts.iter().any(|&n| n > 0))
+            .map(|(index, c)| format!(
+                "{{\"material_id\": {}, \"covered_texels\": {}, \"observed_texels\": {}, \"material_tile_fallback_texels\": {}, \"neutral_fallback_texels\": {}, \"rejected_only_texels\": {}}}",
+                index + 1, c.iter().sum::<usize>(), c[4] + c[5], c[2], c[1], c[3],
+            )).collect::<Vec<_>>();
+        format!("  \"material_coverage\": [\n    {}\n  ],\n", rows.join(",\n    "))
+    });
+
     let manifest = format!(
         concat!(
             "{{\n",
@@ -1546,6 +1571,7 @@ pub fn write_reproject_bundle(
             "  \"seam_sample_pairs\": {spairs},\n",
             "  \"seam_rgb_mae_before\": {sbefore:.6},\n",
             "  \"seam_rgb_mae_after\": {safter:.6},\n",
+            "{material_coverage_json}",
             "  \"view_shading_audits\": [\n    {audits}\n  ],\n",
             "  \"parts\": [\n    {parts}\n  ]\n",
             "}}\n"
@@ -1563,6 +1589,7 @@ pub fn write_reproject_bundle(
         spairs = reproj.seam_sample_pairs,
         sbefore = reproj.seam_rgb_mae_before,
         safter = reproj.seam_rgb_mae_after,
+        material_coverage_json = material_coverage_json,
         audits = audits_json.join(",\n    "),
         parts = parts_json.join(",\n    "),
     );
@@ -1913,6 +1940,58 @@ mod tests {
         assert_eq!(
             hidden.rejected_only_texels + hidden.neutral_fallback_texels,
             hidden.covered_texels
+        );
+        let mut shared = scene.clone();
+        shared.materials.push(Material {
+            name: "bronze--panes--visible--front".into(),
+            ..scene.materials[0].clone()
+        });
+        let other = shared.parts.pop().unwrap().mesh;
+        let part = &mut shared.parts[0];
+        let offset = part.mesh.positions.len() as u32;
+        part.mesh.positions.extend(other.positions);
+        part.mesh
+            .triangles
+            .extend(other.triangles.into_iter().map(|t| t.map(|v| v + offset)));
+        part.face_materials = vec![0, 0, 1, 1];
+        let config = UnwrapConfig {
+            atlas_size: 256,
+            ..UnwrapConfig::default()
+        };
+        let (surf, _) = unwrap_scene("shared_plates", &shared, &config, limits).unwrap();
+        let (geom_pass, part_ids) = render_view_with_part_ids(
+            &shared,
+            &cam,
+            SOURCE_RENDER_OPTIONS,
+            RenderLimits::default(),
+        )
+        .unwrap();
+        let candidate = CandidateView {
+            camera: cam,
+            geom_pass,
+            part_ids,
+            ..candidates.remove(0)
+        };
+        let out = reproject_to_surface(
+            &shared,
+            &surf,
+            &[candidate],
+            None,
+            None,
+            &ReprojectConfig::default(),
+            limits,
+        )
+        .unwrap();
+        let stats = out.material_coverage.unwrap();
+        assert!(stats[0].iter().sum::<usize>() > 100);
+        assert_eq!(
+            stats[0][4] + stats[0][5],
+            0,
+            "hidden region on the same part must not borrow paint"
+        );
+        assert!(
+            stats[1][4] + stats[1][5] > 100,
+            "visible region receives paint"
         );
         let _ = fs::remove_dir_all(&root);
     }

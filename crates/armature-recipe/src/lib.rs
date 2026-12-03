@@ -8,7 +8,7 @@
 use armature_core::{Material, Mesh, Part, Role, Scene, Vec3};
 use armature_geometry::came::{came_network, panel_borders, CameGraph};
 use armature_geometry::loft::{loft_solid, Section3D};
-use armature_geometry::panel::{panel_shell, EdgeChips, PanelShell};
+use armature_geometry::panel::{panel_shell_with_faces, EdgeChips, PanelShell};
 use armature_geometry::socket::Socket;
 use armature_geometry::strip::{guided_strip, GuidedStrip, RaggedEnds, StripLap};
 use armature_geometry::sweep::{
@@ -266,10 +266,20 @@ pub enum Copies {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shape {
     pub kind: ShapeKind,
+    pub panel_materials: Option<PanelMaterials>,
     pub copies: Option<Copies>,
     pub tint: Option<Vec3>,
     pub material_variant: Option<String>,
 }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PanelMaterials {
+    pub name: String,
+    /// Overrides in triangle order: front, back, rim.
+    pub regions: [Option<String>; 3],
+}
+
+const PANEL_REGIONS: [&str; 3] = ["front", "back", "rim"];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PartSpec {
@@ -596,7 +606,42 @@ fn parse_shape(v: &JsonValue, at: &str) -> Result<Shape, String> {
             kinds.join(", ")
         ));
     }
-    check_keys(o, &[present[0], "copies", "tint", "material_variant"], at)?;
+    check_keys(
+        o,
+        &[
+            present[0],
+            "copies",
+            "tint",
+            "material_variant",
+            "panel_materials",
+        ],
+        at,
+    )?;
+    let panel_materials = o
+        .get("panel_materials")
+        .map(|v| {
+            let context = format!("{at}.panel_materials");
+            if present[0] != "panel_shell" {
+                return Err(format!("{context}: requires a panel_shell"));
+            }
+            let o = obj(v, &context)?;
+            check_keys(o, &["name", "front", "back", "rim"], &context)?;
+            let name = string(req(o, "name", &context)?, &context)?;
+            identifier(&name, &context)?;
+            let mut regions = [None, None, None];
+            for (key, region) in PANEL_REGIONS.into_iter().zip(&mut regions) {
+                if let Some(v) = o.get(key) {
+                    let name = string(v, &context)?;
+                    identifier(&name, &context)?;
+                    *region = Some(name);
+                }
+            }
+            if regions.iter().all(Option::is_none) {
+                return Err(format!("{context}: provide at least one region material"));
+            }
+            Ok(PanelMaterials { name, regions })
+        })
+        .transpose()?;
     let tint = o
         .get("tint")
         .map(|v| vec3(v, &format!("{at}.tint")))
@@ -1005,6 +1050,7 @@ fn parse_shape(v: &JsonValue, at: &str) -> Result<Shape, String> {
     };
     Ok(Shape {
         kind,
+        panel_materials,
         copies,
         tint,
         material_variant,
@@ -1678,9 +1724,14 @@ impl Recipe {
         shape: &Shape,
         built_parts: &[Part],
         master: bool,
-    ) -> Result<Vec<Mesh>, String> {
+    ) -> Result<(Vec<Mesh>, usize), String> {
+        let mut panel_face_count = 0;
         let mesh = match &shape.kind {
-            ShapeKind::PanelShell(spec) => panel_shell(spec)?,
+            ShapeKind::PanelShell(spec) => {
+                let (mesh, count) = panel_shell_with_faces(spec)?;
+                panel_face_count = count;
+                mesh
+            }
             ShapeKind::CameNetwork {
                 source,
                 normal,
@@ -1849,7 +1900,7 @@ impl Recipe {
                 )?
             }
         };
-        Ok(match &shape.copies {
+        let meshes = match &shape.copies {
             None => vec![mesh],
             Some(Copies::Translate(offs)) => offs
                 .iter()
@@ -1892,7 +1943,8 @@ impl Recipe {
                 }
                 out
             }
-        })
+        };
+        Ok((meshes, panel_face_count))
     }
 
     fn shape_material_name(&self, part: &PartSpec, shape: &Shape) -> Option<String> {
@@ -1905,6 +1957,10 @@ impl Recipe {
                 format!("{base}--tint-{r:08x}{g:08x}{b:08x}")
             })
         }
+    }
+
+    fn region_name(part: &PartSpec, panel: &PanelMaterials, region: &str, base: &str) -> String {
+        format!("{base}--{}--{}--{region}", part.name, panel.name)
     }
 
     fn scene_materials(&self) -> Result<(Vec<Material>, BTreeMap<String, usize>), String> {
@@ -1957,6 +2013,51 @@ impl Recipe {
             indices.insert(name, materials.len());
             materials.push(material);
         }
+        for part in &self.parts {
+            let mut named_panels = BTreeSet::new();
+            for panel in part
+                .shapes
+                .iter()
+                .filter_map(|s| s.panel_materials.as_ref())
+            {
+                if part.role != Role::Surface {
+                    return Err(format!(
+                        "part '{}': panel materials require a surface part",
+                        part.name
+                    ));
+                }
+                if !named_panels.insert(&panel.name) {
+                    return Err(format!(
+                        "part '{}': duplicate panel name '{}'",
+                        part.name, panel.name
+                    ));
+                }
+                for (region, base) in PANEL_REGIONS.into_iter().zip(&panel.regions) {
+                    let Some(base) = base else { continue };
+                    let mut material = self
+                        .materials
+                        .iter()
+                        .find(|m| &m.name == base)
+                        .cloned()
+                        .ok_or_else(|| {
+                            format!("panel '{}': unknown {region} material '{base}'", panel.name)
+                        })?;
+                    material.name = Self::region_name(part, panel, region, base);
+                    identifier(&material.name, "generated panel region material ID")?;
+                    if base_names.contains(material.name.as_str())
+                        || indices
+                            .insert(material.name.clone(), materials.len())
+                            .is_some()
+                    {
+                        return Err(format!(
+                            "duplicate generated panel material '{}'",
+                            material.name
+                        ));
+                    }
+                    materials.push(material);
+                }
+            }
+        }
         Ok((materials, indices))
     }
 
@@ -1967,10 +2068,9 @@ impl Recipe {
         for p in &self.parts {
             let mut meshes = Vec::new();
             let mut face_materials = Vec::new();
-            let has_variant = p
-                .shapes
-                .iter()
-                .any(|s| s.tint.is_some() || s.material_variant.is_some());
+            let has_variant = p.shapes.iter().any(|s| {
+                s.tint.is_some() || s.material_variant.is_some() || s.panel_materials.is_some()
+            });
             for (i, s) in p.shapes.iter().enumerate() {
                 if let ShapeKind::CameNetwork {
                     source: CameSource::Panels { parts: panes, .. },
@@ -1990,7 +2090,7 @@ impl Recipe {
                         return Err(format!("part '{}' shape {i}: a came network and its panes must share one rigid attachment", p.name));
                     }
                 }
-                let built = self
+                let (built, face_count) = self
                     .build_shape(s, &parts, master)
                     .map_err(|e| format!("part '{}' shape {i}: {e}", p.name))?;
                 if has_variant {
@@ -1998,8 +2098,23 @@ impl Recipe {
                         .shape_material_name(p, s)
                         .map_or(p.material, |name| variants[&name]);
                     for mesh in &built {
-                        face_materials
-                            .resize(face_materials.len() + mesh.triangles.len(), material);
+                        let start = face_materials.len();
+                        face_materials.resize(start + mesh.triangles.len(), material);
+                        if let Some(panel) = &s.panel_materials {
+                            let split = start + face_count;
+                            let rim = split + face_count;
+                            let end = face_materials.len();
+                            for ((name, base), range) in PANEL_REGIONS
+                                .into_iter()
+                                .zip(&panel.regions)
+                                .zip([start..split, split..rim, rim..end])
+                            {
+                                if let Some(base) = base {
+                                    face_materials[range]
+                                        .fill(variants[&Self::region_name(p, panel, name, base)]);
+                                }
+                            }
+                        }
                     }
                 }
                 meshes.extend(built);
@@ -2293,3 +2408,62 @@ fn interp<T: Copy>(keys: &[(f32, T)], f: f32, smooth: bool, lerp: impl Fn(T, T, 
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod panel_regions_tests {
+    use super::*;
+
+    const EXAMPLE: &str = include_str!("../../../examples/recipes/panel_regions.json");
+
+    #[test]
+    fn panel_regions_resolve_after_bevel_relief_and_copies() {
+        let input = EXAMPLE.replace(
+            r#""panel_materials": {"name": "long""#,
+            r#""copies": {"translate": [[0, 0, 0], [0, 0, 20]]}, "panel_materials": {"name": "long""#,
+        );
+        let scene = Recipe::from_json_str(&input)
+            .unwrap()
+            .build_scene(false)
+            .unwrap();
+        assert_eq!(scene.parts.len(), 1);
+        let part = &scene.parts[0];
+        let names: Vec<_> = part
+            .material_runs()
+            .map(|(_, m)| scene.materials[m].name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "glass--skirt--long--front",
+                "iron--skirt--long--back",
+                "iron--skirt--long--rim",
+                "glass--skirt--long--front",
+                "iron--skirt--long--back",
+                "iron--skirt--long--rim",
+                "red_glass--skirt--short--front",
+                "glass",
+                "iron--skirt--short--rim",
+            ]
+        );
+        assert_eq!(part.face_materials.len(), part.mesh.triangles.len());
+        assert_eq!(
+            scene.materials[part.material_at(0)].base_color,
+            scene.materials[0].base_color
+        );
+    }
+
+    #[test]
+    fn ambiguous_panel_names_and_unknown_materials_are_rejected() {
+        let error = |text: String| {
+            Recipe::from_json_str(&text)
+                .unwrap()
+                .build_scene(false)
+                .unwrap_err()
+        };
+        assert!(error(EXAMPLE.replace("\"short\"", "\"long\"")).contains("duplicate panel name"));
+        assert!(
+            error(EXAMPLE.replace("\"front\": \"red_glass\"", "\"front\": \"missing\""))
+                .contains("unknown front material")
+        );
+    }
+}
