@@ -89,4 +89,4 @@ joints, including any generated rigid mesh joints.
 - [Recipes: authoring assets in JSON](docs/recipes.md)
 - [Roadmap](docs/roadmap.md)
 
-No license selected yet; repository owner to decide.
+Armature is licensed under the [BSD 3-Clause License](LICENSE).
