@@ -18,8 +18,8 @@ use armature_render::{
 };
 use armature_rig::{
     audit_motion_and_write_bundle, build_deformable_limb_bundle, build_rig_fixture,
-    evaluate_posed_scene, load_rig_bundle, write_pose_bundle, write_rig_bundle, OptionalAtlasInput,
-    PoseBundleOptions, RigLimits, SceneBindings,
+    evaluate_posed_scene, load_rig_bundle, retarget_animations, write_pose_bundle,
+    write_rig_bundle, OptionalAtlasInput, PoseBundleOptions, RetargetMap, RigLimits, SceneBindings,
 };
 use armature_surface::{
     bake_master_to_game, json::parse_json_bounded, load_bake_bundle, load_candidates_manifest,
@@ -51,6 +51,7 @@ Usage (<fixture> is a built-in fixture name or a path to a recipe .json; see doc
   armature reproject <fixture> <out_dir> --uv <uv_dir> [--bake <bake_dir>] [--candidates <candidates.json> | --procedural | --emit-oracle <dir>] [--max-memory-mib <mib>]
   armature rig <fixture> <out_dir> [--max-memory-mib <mib>]
   armature validate-rig <fixture> --rig <rig_dir> [--master] [--max-memory-mib <mib>]
+  armature retarget <target-fixture> <out_dir> --source-rig <rig_dir> --target-rig <rig_dir> --map <retarget.json> [--max-memory-mib <mib>]
   armature glb2iqm <input.glb> [<output.iqm> | --list] [--clip <name>] [--fps <fps>] [--map-units-per-unit <n>] [--up y|z]
   armature animate <fixture> <output.glb|output.iqm> [--format glb|iqm] [--atlas-skin <filename>] [--rig <rig_dir>] [--surface <surface_dir>] [--master] [--surfaces-only] [--metres | --unit-scale <map_units_per_unit>] [--max-memory-mib <mib>]
   armature pose <fixture> <out_dir> --rig <rig_dir> --clip <CLIP> (--frame <n> | --time <sec>) [--surface <surface_dir>] [--size <px>] [--include-shader-proxies] [--max-memory-mib <mib>]
@@ -1681,6 +1682,104 @@ fn parse_and_run_pose(tail: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_and_run_retarget(tail: &[String]) -> Result<(), String> {
+    let usage = "usage: armature retarget <target-fixture> <out_dir> --source-rig <rig_dir> --target-rig <rig_dir> --map <retarget.json>";
+    let (fixture, out_dir, opts) = extract_target_path_and_opts(tail, usage)?;
+    let mut source_dir: Option<PathBuf> = None;
+    let mut target_dir: Option<PathBuf> = None;
+    let mut map_path: Option<PathBuf> = None;
+    let mut limits = RigLimits::default();
+    let mut i = 0usize;
+    while i < opts.len() {
+        match opts[i].as_str() {
+            "--source-rig" => {
+                let value = opts.get(i + 1).ok_or("missing value after --source-rig")?;
+                source_dir = Some(PathBuf::from(value));
+                i += 2;
+            }
+            "--target-rig" => {
+                let value = opts.get(i + 1).ok_or("missing value after --target-rig")?;
+                target_dir = Some(PathBuf::from(value));
+                i += 2;
+            }
+            "--map" => {
+                let value = opts.get(i + 1).ok_or("missing value after --map")?;
+                map_path = Some(PathBuf::from(value));
+                i += 2;
+            }
+            "--max-memory-mib" => {
+                let value = opts
+                    .get(i + 1)
+                    .ok_or("missing value after --max-memory-mib")?;
+                limits = parse_rig_limits_mib(value)?;
+                i += 2;
+            }
+            other => return Err(format!("unknown retarget option '{other}'; use --help")),
+        }
+    }
+    let source_dir = source_dir.ok_or("retarget requires --source-rig <rig_dir>")?;
+    let target_dir = target_dir.ok_or("retarget requires --target-rig <rig_dir>")?;
+    let map_path = map_path.ok_or("retarget requires --map <retarget.json>")?;
+    let (_, source_rig, _, source_animations) = load_rig_bundle(&source_dir, limits)?;
+    let (target_spec, target_rig, target_bindings, _) = load_rig_bundle(&target_dir, limits)?;
+    if target_spec.fixture_name != fixture {
+        return Err(format!(
+            "rig fixture '{}' does not match requested fixture '{fixture}'",
+            target_spec.fixture_name
+        ));
+    }
+    let map_metadata = fs::metadata(&map_path)
+        .map_err(|e| format!("failed reading '{}': {e}", map_path.display()))?;
+    if usize::try_from(map_metadata.len()).map_or(true, |size| {
+        size > limits.max_working_bytes.min(4 * 1024 * 1024)
+    }) {
+        return Err("retarget map exceeds JSON size limit".into());
+    }
+    let map_json = fs::read_to_string(&map_path)
+        .map_err(|e| format!("failed reading '{}': {e}", map_path.display()))?;
+    let map = RetargetMap::from_json_str(&map_json, &source_rig, &target_rig)?;
+    let result = retarget_animations(&source_rig, &source_animations, &target_rig, &map, limits)?;
+    let game_scene = build_validated_rig_scene(&fixture, false)?;
+    target_spec.validate_against_game_scene(&game_scene)?;
+    target_bindings.validate(&game_scene, &target_rig, limits)?;
+    write_rig_bundle(
+        &out_dir,
+        &target_spec,
+        &target_rig,
+        &target_bindings,
+        &result.animations,
+        limits,
+    )?;
+    fs::write(
+        out_dir.join("retarget.json"),
+        result.report.to_json_string(),
+    )
+    .map_err(|e| e.to_string())?;
+    println!(
+        "retargeted {} -> {}: {} joints, {} clips -> {}",
+        result.report.source_fixture,
+        result.report.target_fixture,
+        result.report.mapped_joint_count,
+        result.animations.clips.len(),
+        out_dir.display()
+    );
+    for clip in &result.report.clips {
+        for foot in &clip.feet {
+            println!(
+                "foot {} / {}: contact={}/{}, below_ground={}, min_clearance={:.4} u, max_contact_speed={:.4} u/s",
+                clip.clip_name,
+                foot.joint_name,
+                foot.contact_frames,
+                foot.sample_count,
+                foot.below_ground_frames,
+                foot.min_clearance_u,
+                foot.max_contact_speed_u_per_sec
+            );
+        }
+    }
+    Ok(())
+}
+
 fn parse_and_run_check_motion(tail: &[String]) -> Result<(), String> {
     let usage = "usage: armature check-motion <fixture> <out_dir> --rig <rig_dir> [--size <px>]";
     let (fixture, out_dir, opts) = extract_target_path_and_opts(tail, usage)?;
@@ -1786,6 +1885,7 @@ pub(crate) fn run_args(args: &[String]) -> Result<(), String> {
         "reproject" => parse_and_run_reproject(&args[1..]),
         "rig" => parse_and_run_rig(&args[1..]),
         "validate-rig" => parse_and_run_validate_rig(&args[1..]),
+        "retarget" => parse_and_run_retarget(&args[1..]),
         "animate" => parse_and_run_animate(&args[1..]),
         "glb2iqm" => parse_and_run_glb2iqm(&args[1..]),
         "pose" => parse_and_run_pose(&args[1..]),
@@ -2885,6 +2985,56 @@ mod tests {
         ]))
         .is_err());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn retarget_cli_writes_a_valid_target_bundle_and_report() {
+        let root = env::temp_dir().join(format!("armature_cli_retarget_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir(&root).unwrap();
+        let source = root.join("source");
+        let output = root.join("output");
+        let map_path = root.join("map.json");
+        run_args(&svec(&["rig", "helmet", source.to_str().unwrap()])).unwrap();
+        fs::write(
+            &map_path,
+            r#"{
+                "schema":"armature.retarget.v0.1",
+                "joints":{
+                    "root":"root","spine":"spine","chest":"chest",
+                    "neck":"neck","head":"head","neck_lame_lower":"neck_lame_lower"
+                },
+                "root":"root",
+                "root_motion_scale":1.0,
+                "feet":[]
+            }"#,
+        )
+        .unwrap();
+        run_args(&svec(&[
+            "retarget",
+            "helmet",
+            output.to_str().unwrap(),
+            "--source-rig",
+            source.to_str().unwrap(),
+            "--target-rig",
+            source.to_str().unwrap(),
+            "--map",
+            map_path.to_str().unwrap(),
+        ]))
+        .unwrap();
+        let (_, rig, _, animations) = load_rig_bundle(&output, RigLimits::default()).unwrap();
+        assert_eq!(animations.clips.len(), 6);
+        assert_eq!(rig.spec.joints.len(), 6);
+        let report = fs::read_to_string(output.join("retarget.json")).unwrap();
+        assert!(report.contains("\"mapped_joint_count\": 6"));
+        run_args(&svec(&[
+            "validate-rig",
+            "helmet",
+            "--rig",
+            output.to_str().unwrap(),
+        ]))
+        .unwrap();
         let _ = fs::remove_dir_all(&root);
     }
 }
