@@ -1693,16 +1693,12 @@ fn parse_and_run_retarget(tail: &[String]) -> Result<(), String> {
     while i < opts.len() {
         match opts[i].as_str() {
             "--source-rig" => {
-                let value = opts
-                    .get(i + 1)
-                    .ok_or("missing value after --source-rig")?;
+                let value = opts.get(i + 1).ok_or("missing value after --source-rig")?;
                 source_dir = Some(PathBuf::from(value));
                 i += 2;
             }
             "--target-rig" => {
-                let value = opts
-                    .get(i + 1)
-                    .ok_or("missing value after --target-rig")?;
+                let value = opts.get(i + 1).ok_or("missing value after --target-rig")?;
                 target_dir = Some(PathBuf::from(value));
                 i += 2;
             }
@@ -1734,21 +1730,15 @@ fn parse_and_run_retarget(tail: &[String]) -> Result<(), String> {
     }
     let map_metadata = fs::metadata(&map_path)
         .map_err(|e| format!("failed reading '{}': {e}", map_path.display()))?;
-    if usize::try_from(map_metadata.len())
-        .map_or(true, |size| size > limits.max_working_bytes.min(4 * 1024 * 1024))
-    {
+    if usize::try_from(map_metadata.len()).map_or(true, |size| {
+        size > limits.max_working_bytes.min(4 * 1024 * 1024)
+    }) {
         return Err("retarget map exceeds JSON size limit".into());
     }
     let map_json = fs::read_to_string(&map_path)
         .map_err(|e| format!("failed reading '{}': {e}", map_path.display()))?;
     let map = RetargetMap::from_json_str(&map_json, &source_rig, &target_rig)?;
-    let result = retarget_animations(
-        &source_rig,
-        &source_animations,
-        &target_rig,
-        &map,
-        limits,
-    )?;
+    let result = retarget_animations(&source_rig, &source_animations, &target_rig, &map, limits)?;
     let game_scene = build_validated_rig_scene(&fixture, false)?;
     target_spec.validate_against_game_scene(&game_scene)?;
     target_bindings.validate(&game_scene, &target_rig, limits)?;
@@ -1760,8 +1750,11 @@ fn parse_and_run_retarget(tail: &[String]) -> Result<(), String> {
         &result.animations,
         limits,
     )?;
-    fs::write(out_dir.join("retarget.json"), result.report.to_json_string())
-        .map_err(|e| e.to_string())?;
+    fs::write(
+        out_dir.join("retarget.json"),
+        result.report.to_json_string(),
+    )
+    .map_err(|e| e.to_string())?;
     println!(
         "retargeted {} -> {}: {} joints, {} clips -> {}",
         result.report.source_fixture,

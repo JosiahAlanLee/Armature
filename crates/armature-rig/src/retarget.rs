@@ -7,9 +7,7 @@
 use crate::clip::{
     enforce_quat_track_sign_continuity, AnimationSet, ClipDef, JointChannel, ANIMATION_SCHEMA_V01,
 };
-use crate::math::{
-    dist3, quat_conjugate, quat_mul, quat_normalize_checked, Quat,
-};
+use crate::math::{dist3, quat_conjugate, quat_mul, quat_normalize_checked, Quat};
 use crate::rig::{json_escape, RigLimits, ValidatedRig};
 use armature_core::Vec3;
 use armature_surface::json::parse_json_bounded;
@@ -95,7 +93,9 @@ impl RetargetMap {
 
     fn validate(&self, source: &ValidatedRig, target: &ValidatedRig) -> Result<(), String> {
         if self.joints.is_empty() || self.joints.len() > source.spec.joints.len() {
-            return Err("retarget joint map must be nonempty and no larger than the source rig".into());
+            return Err(
+                "retarget joint map must be nonempty and no larger than the source rig".into(),
+            );
         }
         if source.spec.scale_policy != target.spec.scale_policy {
             return Err("retarget rigs must use the same scale policy".into());
@@ -138,9 +138,7 @@ impl RetargetMap {
         {
             return Err("retarget root joints must both be hierarchy roots".into());
         }
-        if !self.root_motion_scale.is_finite()
-            || !(0.0..=16.0).contains(&self.root_motion_scale)
-        {
+        if !self.root_motion_scale.is_finite() || !(0.0..=16.0).contains(&self.root_motion_scale) {
             return Err("root_motion_scale must be finite and in 0..=16".into());
         }
         if !self.ground_z.is_finite() {
@@ -420,8 +418,10 @@ fn build_report(
         }
         if clip.looping {
             for foot in &mut accumulators {
-                if let (Some((first_position, first_contact)), Some((last_position, last_contact))) =
-                    (foot.first, foot.previous)
+                if let (
+                    Some((first_position, first_contact)),
+                    Some((last_position, last_contact)),
+                ) = (foot.first, foot.previous)
                 {
                     if first_contact && last_contact {
                         let speed = dist3(last_position, first_position) * clip.fps as f32;
@@ -463,12 +463,7 @@ mod tests {
     use crate::math::{quat_from_axis_angle, quat_identity};
     use crate::rig::{JointDef, RigSpec, ScalePolicy, RIG_SCHEMA_V01};
 
-    fn joint(
-        name: &str,
-        parent: Option<usize>,
-        translation: Vec3,
-        rotation: Quat,
-    ) -> JointDef {
+    fn joint(name: &str, parent: Option<usize>, translation: Vec3, rotation: Quat) -> JointDef {
         JointDef {
             name: name.to_string(),
             parent,
@@ -490,13 +485,21 @@ mod tests {
             joint(
                 if target { "master_root" } else { "root" },
                 None,
-                if target { [10.0, 0.0, 0.0] } else { [0.0, 0.0, 0.0] },
+                if target {
+                    [10.0, 0.0, 0.0]
+                } else {
+                    [0.0, 0.0, 0.0]
+                },
                 quat_identity(),
             ),
             joint(
                 if target { "wrist" } else { "hand" },
                 Some(0),
-                if target { [0.0, 0.0, 3.0] } else { [0.0, 0.0, 2.0] },
+                if target {
+                    [0.0, 0.0, 3.0]
+                } else {
+                    [0.0, 0.0, 2.0]
+                },
                 rotation,
             ),
         ];
@@ -582,14 +585,8 @@ mod tests {
             &target,
         )
         .unwrap();
-        let result = retarget_animations(
-            &source,
-            &animations,
-            &target,
-            &map,
-            RigLimits::default(),
-        )
-        .unwrap();
+        let result =
+            retarget_animations(&source, &animations, &target, &map, RigLimits::default()).unwrap();
         let clip = &result.animations.clips[0];
         assert_eq!(
             clip.channels[0].translations.as_ref().unwrap(),
