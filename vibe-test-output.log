@@ -1,0 +1,38 @@
+[1m[92m   Compiling[0m armature-core v0.1.0 (/home/runner/work/Armature/Armature/crates/armature-core)
+[1m[92m   Compiling[0m armature-geometry v0.1.0 (/home/runner/work/Armature/Armature/crates/armature-geometry)
+[1m[92m   Compiling[0m armature-render v0.1.0 (/home/runner/work/Armature/Armature/crates/armature-render)
+[1m[92m   Compiling[0m armature-surface v0.1.0 (/home/runner/work/Armature/Armature/crates/armature-surface)
+[1m[92m   Compiling[0m armature-rig v0.1.0 (/home/runner/work/Armature/Armature/crates/armature-rig)
+[1m[33mwarning[0m[1m: unused import: `Quat`[0m
+  [1m[94m--> [0mcrates/armature-rig/src/retarget.rs:10:76
+   [1m[94m|[0m
+[1m[94m10[0m [1m[94m|[0m use crate::math::{dist3, quat_conjugate, quat_mul, quat_normalize_checked, Quat};
+   [1m[94m|[0m                                                                            [1m[33m^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+[1m[92m   Compiling[0m armature-export v0.1.0 (/home/runner/work/Armature/Armature/crates/armature-export)
+[1m[92m   Compiling[0m armature-recipe v0.1.0 (/home/runner/work/Armature/Armature/crates/armature-recipe)
+[1m[33mwarning[0m: `armature-rig` (lib) generated 1 warning (run `cargo fix --lib -p armature-rig` to apply 1 suggestion)
+[1m[91merror[E0603][0m[1m: enum import `ScalePolicy` is private[0m
+   [1m[94m--> [0mcrates/armature-rig/src/retarget.rs:464:41
+    [1m[94m|[0m
+[1m[94m464[0m [1m[94m|[0m     use crate::rig::{JointDef, RigSpec, ScalePolicy, RIG_SCHEMA_V01};
+    [1m[94m|[0m                                         [1m[91m^^^^^^^^^^^[0m [1m[91mprivate enum import[0m
+    [1m[94m|[0m
+[1m[92mnote[0m: the enum import `ScalePolicy` is defined here...
+   [1m[94m--> [0mcrates/armature-rig/src/rig.rs:5:5
+    [1m[94m|[0m
+[1m[94m  5[0m [1m[94m|[0m     ScalePolicy,
+    [1m[94m|[0m     [1m[92m^^^^^^^^^^^[0m
+[1m[92mnote[0m: ...and refers to the enum `ScalePolicy` which is defined here
+   [1m[94m--> [0mcrates/armature-rig/src/math.rs:13:1
+    [1m[94m|[0m
+[1m[94m 13[0m [1m[94m|[0m pub enum ScalePolicy {
+    [1m[94m|[0m [1m[92m^^^^^^^^^^^^^^^^^^^^[0m [1m[92myou could import this directly[0m
+
+[1m[92m   Compiling[0m armature-cli v0.1.0 (/home/runner/work/Armature/Armature/crates/armature-cli)
+[1mFor more information about this error, try `rustc --explain E0603`.[0m
+[1m[91merror[0m: could not compile `armature-rig` (lib test) due to 1 previous error
+[1m[33mwarning[0m: build failed, waiting for other jobs to finish...
+TEST_EXIT:101
