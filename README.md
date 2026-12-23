@@ -19,6 +19,7 @@ cargo build --workspace --release --locked --offline
 ./target/release/armature build helmet out/helmet-textured.glb --surface out/helmet-surface
 ./target/release/armature rig helmet_cuirass out/djinn-rig
 ./target/release/armature validate-rig helmet_cuirass --rig out/djinn-rig
+./target/release/armature retarget helmet_cuirass out/djinn-retargeted --source-rig out/source-rig --target-rig out/djinn-rig --map retarget-map.json
 ./target/release/armature animate helmet_cuirass out/djinn-animated.glb --rig out/djinn-rig
 ./target/release/armature pose helmet_cuirass out/djinn-pose --rig out/djinn-rig --clip LOOK_LEFT --frame 12 --size 512
 ./target/release/armature check-motion helmet_cuirass out/djinn-motion --rig out/djinn-rig
@@ -87,6 +88,7 @@ joints, including any generated rigid mesh joints.
 - [Wave 4 surface implementation brief](docs/wave4-surface-brief.md) & [Wave 4 report](docs/surface-wave4.md)
 - [Wave 5 articulation implementation brief](docs/wave5-articulation-brief.md) & [Wave 5 report](docs/articulation-wave5.md)
 - [Recipes: authoring assets in JSON](docs/recipes.md)
+- [Animation retargeting and foot reports](docs/retargeting.md)
 - [Roadmap](docs/roadmap.md)
 
 Armature is licensed under the [BSD 3-Clause License](LICENSE).

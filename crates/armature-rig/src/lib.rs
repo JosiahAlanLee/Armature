@@ -6,6 +6,7 @@ pub mod collision;
 pub mod fixtures;
 pub mod math;
 pub mod pose;
+pub mod retarget;
 pub mod rig;
 pub mod skin;
 
@@ -31,6 +32,10 @@ pub use pose::{
     render_lit_clay_rgb8, render_posed_atlas_view, transform_surface_for_pose,
     union_six_view_cameras, write_pose_bundle, MotionAuditReport, OptionalAtlasInput,
     PoseBundleOptions, PosedEvaluation, WorstPairRecord, POSE_SCHEMA_V01,
+};
+pub use retarget::{
+    retarget_animations, ClipRetargetReport, FootReport, RetargetMap, RetargetReport, Retargeted,
+    RETARGET_SCHEMA_V01,
 };
 pub use rig::{
     JointDef, JointLimitsDeg, RigLimits, RigSocket, RigSpec, ValidatedRig, RIG_SCHEMA_V01,
