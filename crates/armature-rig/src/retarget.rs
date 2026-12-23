@@ -7,7 +7,7 @@
 use crate::clip::{
     enforce_quat_track_sign_continuity, AnimationSet, ClipDef, JointChannel, ANIMATION_SCHEMA_V01,
 };
-use crate::math::{dist3, quat_conjugate, quat_mul, quat_normalize_checked, Quat};
+use crate::math::{dist3, quat_conjugate, quat_mul, quat_normalize_checked};
 use crate::rig::{json_escape, RigLimits, ValidatedRig};
 use armature_core::Vec3;
 use armature_surface::json::parse_json_bounded;
@@ -460,8 +460,8 @@ fn build_report(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::math::{quat_from_axis_angle, quat_identity};
-    use crate::rig::{JointDef, RigSpec, ScalePolicy, RIG_SCHEMA_V01};
+    use crate::math::{quat_from_axis_angle, quat_identity, Quat, ScalePolicy};
+    use crate::rig::{JointDef, RigSpec, RIG_SCHEMA_V01};
 
     fn joint(name: &str, parent: Option<usize>, translation: Vec3, rotation: Quat) -> JointDef {
         JointDef {
