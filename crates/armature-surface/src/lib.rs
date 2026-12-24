@@ -14,6 +14,7 @@ pub mod contract;
 pub mod hash;
 pub mod image_io;
 pub mod json;
+mod pack;
 pub mod reproject;
 mod trim_charts;
 pub mod unwrap;

@@ -46,7 +46,7 @@ Usage (<fixture> is a built-in fixture name or a path to a recipe .json; see doc
   armature condition <fixture> <out_dir> [options]
   armature reference <fixture> <output.svg> --sheet <reference.json> [--clip <name> --frame <n>]
   armature compare <fixture> <out_dir> [options]
-  armature unwrap <fixture> <out_dir> [--size <px>] [--padding <px>] [--chart-merge-angle <deg>] [--master] [--max-memory-mib <mib>]
+  armature unwrap <fixture> <out_dir> [--size <px>] [--padding <px>] [--chart-merge-angle <deg>] [--tight] [--master] [--max-memory-mib <mib>]
   armature bake <fixture> <out_dir> [--size <px>] [--uv <uv_dir>] [--ray-distance <u>] [--min-normal-cos <f>] [--no-ao] [--max-memory-mib <mib>]
   armature reproject <fixture> <out_dir> --uv <uv_dir> [--bake <bake_dir>] [--candidates <candidates.json> | --procedural | --emit-oracle <dir>] [--max-memory-mib <mib>]
   armature rig <fixture> <out_dir> [--max-memory-mib <mib>]
@@ -94,6 +94,7 @@ Surface options (unwrap / bake / reproject / build --surface; default budget: 25
   --size <px>                   Atlas resolution in {256, 512, 1024, 2048, 4096} (default: 2048)
   --padding <px>                Per-side island gutter padding in texels (default: 8 at 2048)
   --chart-merge-angle <deg>     Enable chart merging up to this angle in [0, 180)
+  --tight                       Pack chart shapes, not boxes: finer texels, but a new layout
   --uv <uv_dir>                 Reuse validated unwrap bundle (required for reproject; optional for bake)
   --bake <bake_dir>             Compose validated master-to-game normal + ORM maps into reproject
   --ray-distance <u>            Bidirectional bake ray distance in map units (default: 0.5)
@@ -540,7 +541,7 @@ fn parse_and_run_validate(tail: &[String]) -> Result<(), String> {
 fn parse_and_run_unwrap(tail: &[String]) -> Result<(), String> {
     if tail.len() < 2 {
         return Err(format!(
-            "usage: armature unwrap <fixture> <out_dir> [--size <px>] [--padding <px>] [--chart-merge-angle <deg>] [--master] [--max-memory-mib <mib>] (fixtures: {})",
+            "usage: armature unwrap <fixture> <out_dir> [--size <px>] [--padding <px>] [--chart-merge-angle <deg>] [--tight] [--master] [--max-memory-mib <mib>] (fixtures: {})",
             fixture_names_csv()
         ));
     }
@@ -575,6 +576,10 @@ fn parse_and_run_unwrap(tail: &[String]) -> Result<(), String> {
                     .ok_or("missing value after --chart-merge-angle")?;
                 cfg.chart_merge_angle_deg = Some(parse_f32_flag("--chart-merge-angle", val)?);
                 i += 2;
+            }
+            "--tight" => {
+                cfg.tight_pack = true;
+                i += 1;
             }
             "--max-memory-mib" => {
                 let val = tail
