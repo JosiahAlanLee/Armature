@@ -400,11 +400,11 @@ fn finalize_report(
         reference_summary: ref_sum,
         candidate_summary: cand_sum,
         views,
-        mean_silhouette_iou: (iou_cnt > 0).then(|| iou_sum / (iou_cnt as f64)),
+        mean_silhouette_iou: (iou_cnt > 0).then_some(iou_sum / (iou_cnt as f64)),
         min_silhouette_iou: min_iou,
         total_intersection_pixels: total_inter,
         total_union_pixels: total_union,
-        global_depth_mae: (total_inter > 0).then(|| weighted_abs_depth / (total_inter as f64)),
+        global_depth_mae: (total_inter > 0).then_some(weighted_abs_depth / (total_inter as f64)),
         global_depth_max_abs_err: global_max_err,
         any_out_of_frame: any_oof,
     }

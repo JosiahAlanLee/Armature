@@ -467,6 +467,16 @@ triangles can unfold along eligible edges into one metric net when it fits witho
 overlaps. Repeated copies get unique atlas space and the requested gutters. Charts that fail
 unfolding fall back to planar segmentation. Charts are oriented to reduce unused bounding area.
 
+### Tight packing
+
+`armature unwrap <fixture> <out_dir> --tight` packs the charts' real shapes instead of their
+bounding boxes. Small charts settle inside the rings and arches of large ones, and every chart
+may be turned. The padding is unchanged. The example recipes gain 10% to 41% in texels per map
+unit at the same atlas size, and unwrap takes about a second.
+
+The boxed layout remains the default, because textures painted for one layout don't fit another.
+Pass the tight bundle to `bake`, `reproject` and `build` as usual.
+
 The unwrap manifest reports area-weighted texels per map unit for each part and measured
 small-island occupancy. A small island has an unpadded packed bounding area of at most 64
 square texels, and its occupancy is its UV triangle area divided by the entire atlas area.

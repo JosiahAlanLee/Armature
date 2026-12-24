@@ -7,6 +7,7 @@ use crate::contract::{
     SmoothingPolicy, SurfaceLimits, SurfaceMeshSet, SURFACE_SCHEMA_V01,
 };
 use crate::hash::{scene_connectivity_fingerprint, scene_surface_fingerprint};
+use crate::pack;
 use crate::trim_charts::{self, orient_for_packing, unfold_trim, UvTri, MAX_TRIM_FACES};
 use armature_core::{cross, dot, sub, Mesh, Part, Role, Scene, Vec3};
 use armature_render::encode::{png_gray8, png_rgb8, publish_staged_dir};
@@ -24,6 +25,9 @@ pub struct UnwrapConfig {
     pub chart_merge_angle_deg: Option<f32>,
     /// Minimum `dot(tri_normal, chart_mean_normal)` before splitting a curved patch (`0.46` default).
     pub min_chart_normal_cos: f32,
+    /// Pack chart shapes instead of their bounding boxes. Off keeps the original layout, so
+    /// textures painted for it still fit.
+    pub tight_pack: bool,
 }
 
 impl Default for UnwrapConfig {
@@ -34,6 +38,7 @@ impl Default for UnwrapConfig {
             smoothing: SmoothingPolicy::default(),
             chart_merge_angle_deg: None,
             min_chart_normal_cos: 0.46,
+            tight_pack: false,
         }
     }
 }
@@ -537,7 +542,7 @@ fn build_part_raw_charts(
             .filter(|uvs| patch.len() == 1 || count_positive_area_uv_overlaps(uvs, 16, 1e-11) == 0);
 
         if let Some(mut uvs) = valid_uvs {
-            if cfg.chart_merge_angle_deg.is_some() {
+            if cfg.tight_pack || cfg.chart_merge_angle_deg.is_some() {
                 orient_for_packing(&mut uvs);
             }
             out_charts.push(make_raw_chart(part, part_index, importance, patch, uvs));
@@ -733,6 +738,75 @@ fn try_pack_skyline(
     Some(placed)
 }
 
+/// Repacks charts by shape at the largest scale that fits, turning them in place. Falls back to
+/// the box layout it is given, so the result is never smaller.
+fn pack_tight(
+    charts: &mut [RawChart],
+    boxes: Vec<PlacedRect>,
+    box_tpu: f32,
+    atlas_size: u32,
+    pad_px: u32,
+) -> (Vec<PlacedRect>, f32) {
+    let shapes: Vec<_> = charts
+        .iter()
+        .map(|c| pack::Shape {
+            tris: &c.metric_uvs,
+            size: c.max_uv,
+            importance: c.importance,
+        })
+        .collect();
+    // No layout can exceed the scale at which the charts' own area fills the atlas.
+    let area: f64 = charts
+        .iter()
+        .flat_map(|c| {
+            c.metric_uvs
+                .iter()
+                .map(move |t| (t, f64::from(c.importance)))
+        })
+        .map(|(t, w)| {
+            let [a, b, c] = t.map(|p| p.map(f64::from));
+            0.5 * ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])).abs() * w * w
+        })
+        .sum();
+    let mut lo = box_tpu;
+    let mut hi = (f64::from(atlas_size) / area.max(1e-9).sqrt()) as f32;
+    let mut best = None;
+    while hi - lo > 0.004 * lo {
+        let mid = 0.5 * (lo + hi);
+        match pack::try_pack(&shapes, atlas_size, pad_px, mid) {
+            Some(found) => {
+                best = Some(found);
+                lo = mid;
+            }
+            None => hi = mid,
+        }
+    }
+    let Some(best) = best else {
+        return (boxes, box_tpu);
+    };
+    let placed = charts
+        .iter_mut()
+        .zip(best)
+        .map(|(c, at)| {
+            let texels = pack::turned_size(
+                pack::texel_size(c.max_uv, lo * c.importance),
+                at.quarter_turns,
+            );
+            for p in c.metric_uvs.iter_mut().flatten() {
+                *p = pack::turn(*p, c.max_uv, at.quarter_turns);
+            }
+            c.max_uv = pack::turned_size(c.max_uv, at.quarter_turns);
+            PlacedRect {
+                x_px: at.x_px,
+                y_px: at.y_px,
+                inner_w_px: texels[0],
+                inner_h_px: texels[1],
+            }
+        })
+        .collect();
+    (placed, lo)
+}
+
 /// Unwrap all `Role::Surface` parts of `scene` into a shared padded atlas (`W4-S2`).
 pub fn unwrap_scene(
     fixture_name: &str,
@@ -835,6 +909,11 @@ pub fn unwrap_scene(
     }
     let placed = try_pack_skyline(&raw_charts, &order, cfg.atlas_size, pad_px, lo_tpu)
         .ok_or("unexpected skyline pack failure at converged scale")?;
+    let (placed, lo_tpu) = if cfg.tight_pack {
+        pack_tight(&mut raw_charts, placed, lo_tpu, cfg.atlas_size, pad_px)
+    } else {
+        (placed, lo_tpu)
+    };
 
     // Map metric UVs into normalized `[0, 1]²` atlas coordinates and assemble `PartSurface`s:
     let inv_atlas = 1.0 / (cfg.atlas_size as f32);
@@ -1463,5 +1542,89 @@ mod tests {
             ..UnwrapConfig::default()
         };
         assert!(unwrap_scene("helmet", &he, &bad_cfg, SurfaceLimits::default()).is_err());
+    }
+
+    /// Charts whose texels come closer than `2 * pad`, or closer than `pad` to the edge,
+    /// measured on the finished UVs rather than on the packer's own grid.
+    fn spacing_violations(surf: &SurfaceMeshSet) -> usize {
+        let s = surf.atlas_size as usize;
+        let pad = surf.padding_texels as usize;
+        let mut owner = vec![u32::MAX; s * s];
+        for tc in surf.parts.iter().flat_map(|p| &p.corners) {
+            let p = [0, 1, 2].map(|i| tc[i].uv.map(|v| v * s as f32));
+            let span = |axis: usize| {
+                let lo = p.iter().fold(f32::INFINITY, |m, c| m.min(c[axis]));
+                let hi = p.iter().fold(0.0f32, |m, c| m.max(c[axis]));
+                lo as usize..=(hi as usize).min(s - 1)
+            };
+            let sign = edge_fn(p[0][0], p[0][1], p[1][0], p[1][1], p[2][0], p[2][1]).signum();
+            for y in span(1) {
+                for x in span(0) {
+                    let inside = (0..3).all(|i| {
+                        let (a, b) = (p[i], p[(i + 1) % 3]);
+                        let (cx, cy) = (x as f32 + 0.5, y as f32 + 0.5);
+                        edge_fn(a[0], a[1], b[0], b[1], cx, cy) * sign >= 0.0
+                    });
+                    if inside {
+                        owner[y * s + x] = tc[0].chart_id;
+                    }
+                }
+            }
+        }
+        let mut bad = 0;
+        for y in 0..s {
+            for x in 0..s {
+                let id = owner[y * s + x];
+                if id == u32::MAX {
+                    continue;
+                }
+                let near_edge = [x, y].iter().any(|&v| v < pad || v >= s - pad);
+                // Looking down and right covers every pair once per direction.
+                let crowded = (y..=(y + 2 * pad - 1).min(s - 1)).any(|ny| {
+                    (x.saturating_sub(2 * pad - 1)..=(x + 2 * pad - 1).min(s - 1)).any(|nx| {
+                        let other = owner[ny * s + nx];
+                        other != u32::MAX && other != id
+                    })
+                });
+                bad += usize::from(near_edge || crowded);
+            }
+        }
+        bad
+    }
+
+    #[test]
+    fn tight_packing_is_denser_and_keeps_the_padding() {
+        let helmet = armature_geometry::helmet(false).unwrap();
+        for (atlas_size, padding_texels) in [(256, None), (512, None), (1024, None), (512, Some(3))]
+        {
+            let boxes = UnwrapConfig {
+                atlas_size,
+                padding_texels,
+                ..UnwrapConfig::default()
+            };
+            let tight = UnwrapConfig {
+                tight_pack: true,
+                ..boxes
+            };
+            let limits = SurfaceLimits::default();
+            let (_, before) = unwrap_scene("helmet", &helmet, &boxes, limits).unwrap();
+            let (surf, after) = unwrap_scene("helmet", &helmet, &tight, limits).unwrap();
+            assert_eq!(after.positive_area_overlaps, 0);
+            assert_eq!(after.chart_count, before.chart_count);
+            assert!((after.mean_l2_stretch - before.mean_l2_stretch).abs() < 1e-3);
+            assert!(
+                after.mean_texels_per_unit > 1.2 * before.mean_texels_per_unit,
+                "{atlas_size}: {} texels per unit, was {}",
+                after.mean_texels_per_unit,
+                before.mean_texels_per_unit
+            );
+            assert_eq!(
+                spacing_violations(&surf),
+                0,
+                "{atlas_size} {padding_texels:?}"
+            );
+            let (again, _) = unwrap_scene("helmet", &helmet, &tight, limits).unwrap();
+            assert_eq!(surf, again, "tight packing must be deterministic");
+        }
     }
 }
