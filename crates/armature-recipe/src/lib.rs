@@ -20,10 +20,10 @@ use armature_geometry::{
     MuscleSheetSpec, ScatterMotif, SurfaceScatterSpec,
 };
 use armature_rig::{
-    enforce_quat_track_sign_continuity, quat_from_axis_angle, AnimationSet, BindingMode, ClipDef,
-    ClipEvent, JointChannel, JointDef, JointLimitsDeg, PartBinding, Quat, RigLimits, RigSpec,
-    ScalePolicy, SceneBindings, ValidatedRig, VertexWeights, ANIMATION_SCHEMA_V01,
-    BINDINGS_SCHEMA_V01, RIG_SCHEMA_V01,
+    enforce_quat_track_sign_continuity, quat_from_axis_angle, quat_mul, quat_normalize_checked,
+    AnimationSet, BindingMode, ClipDef, ClipEvent, JointChannel, JointDef, JointLimitsDeg,
+    PartBinding, Quat, RigLimits, RigSpec, ScalePolicy, SceneBindings, ValidatedRig, VertexWeights,
+    ANIMATION_SCHEMA_V01, BINDINGS_SCHEMA_V01, RIG_SCHEMA_V01,
 };
 use armature_surface::json::{parse_json_bounded, JsonValue};
 use armature_surface::{scene_connectivity_fingerprint, scene_surface_fingerprint};
@@ -3152,67 +3152,85 @@ impl Recipe {
         if c.fps == 0 || c.frames < 2 {
             return Err(format!("{at}: needs fps >= 1 and frames >= 2"));
         }
-        let mut channels = Vec::with_capacity(c.tracks.len());
-        let mut seen = BTreeSet::new();
-        let mut sampled_axis_deg: BTreeMap<usize, (Vec3, Vec<f32>)> = BTreeMap::new();
         let n = c.frames as usize;
         let times_template: Vec<f32> = (0..n).map(|f| f as f32 / c.fps as f32).collect();
+        let mut channels = Vec::with_capacity(c.tracks.len());
+        let mut seen = BTreeSet::new();
+        let mut sampled_axis_deg: BTreeMap<usize, Vec<(Vec3, Vec<f32>)>> = BTreeMap::new();
+        // Tracks naming the same joint combine into its one channel.
+        let mut by_joint: BTreeMap<usize, Vec<&TrackSpec>> = BTreeMap::new();
         for t in &c.tracks {
             let &ji = index
                 .get(&t.joint)
                 .ok_or_else(|| format!("{at}: no joint named '{}'", t.joint))?;
-            if !seen.insert(ji) {
-                return Err(format!("{at}: joint '{}' has more than one track", t.joint));
-            }
-            let times = times_template.clone();
+            by_joint.entry(ji).or_default().push(t);
+        }
+        for (ji, tracks) in by_joint {
+            seen.insert(ji);
+            let joint = &joint_specs[ji].name;
             let rest = spec.joints[ji].rest_local_translation;
-            let rotations = if t.angle_keys.is_empty() {
-                None
-            } else {
-                let axis = t.axis.unwrap();
-                let degs: Vec<f32> = (0..n)
-                    .map(|f| interp(&t.angle_keys, f as f32, t.smooth, |a, b, s| a + s * (b - a)))
-                    .collect();
-                let mut q: Vec<Quat> = degs
-                    .iter()
-                    .map(|&deg| quat_from_axis_angle(axis, deg.to_radians()))
-                    .collect::<Result<_, _>>()
-                    .map_err(|e| format!("{at}: {e}"))?;
-                enforce_quat_track_sign_continuity(&mut q);
-                if joint_specs
-                    .iter()
-                    .any(|j| j.driven.as_ref().is_some_and(|drv| drv.source == t.joint))
-                {
-                    let ax_len = armature_core::dot(axis, axis).sqrt();
-                    if !ax_len.is_finite() || ax_len <= 1e-12 {
-                        return Err(format!("{at}: invalid driver track axis on '{}'", t.joint));
-                    }
-                    sampled_axis_deg.insert(ji, (axis.map(|v| v / ax_len), degs));
-                }
-                Some(q)
-            };
-            let translations = if t.offset_keys.is_empty() {
-                None
-            } else {
-                Some(
-                    (0..n)
+            let is_driver = joint_specs
+                .iter()
+                .any(|j| j.driven.as_ref().is_some_and(|drv| drv.source == *joint));
+            let mut rotations: Option<Vec<Quat>> = None;
+            let mut translations: Option<Vec<Vec3>> = None;
+            for t in tracks {
+                if let (Some(axis), false) = (t.axis, t.angle_keys.is_empty()) {
+                    let degs: Vec<f32> = (0..n)
                         .map(|f| {
-                            let o = interp(&t.offset_keys, f as f32, t.smooth, |a, b, s| {
-                                [
-                                    a[0] + s * (b[0] - a[0]),
-                                    a[1] + s * (b[1] - a[1]),
-                                    a[2] + s * (b[2] - a[2]),
-                                ]
-                            });
-                            [rest[0] + o[0], rest[1] + o[1], rest[2] + o[2]]
+                            interp(&t.angle_keys, f as f32, t.smooth, |a, b, s| a + s * (b - a))
                         })
-                        .collect(),
-                )
-            };
+                        .collect();
+                    let q: Vec<Quat> = degs
+                        .iter()
+                        .map(|&deg| quat_from_axis_angle(axis, deg.to_radians()))
+                        .collect::<Result<_, _>>()
+                        .map_err(|e| format!("{at}: {e}"))?;
+                    rotations = Some(match rotations {
+                        None => q,
+                        // Axes stay fixed in the parent's frame, so a later track multiplies
+                        // on the left: it turns the result of the tracks listed before it.
+                        Some(prev) => prev
+                            .iter()
+                            .zip(&q)
+                            .map(|(&before, &turn)| quat_normalize_checked(quat_mul(turn, before)))
+                            .collect::<Result<_, _>>()
+                            .map_err(|e| format!("{at}: {e}"))?,
+                    });
+                    if is_driver {
+                        let ax_len = armature_core::dot(axis, axis).sqrt();
+                        if !ax_len.is_finite() || ax_len <= 1e-12 {
+                            return Err(format!("{at}: invalid driver track axis on '{joint}'"));
+                        }
+                        sampled_axis_deg
+                            .entry(ji)
+                            .or_default()
+                            .push((axis.map(|v| v / ax_len), degs));
+                    }
+                }
+                if !t.offset_keys.is_empty() {
+                    let sum = translations.get_or_insert_with(|| vec![rest; n]);
+                    for (f, at_frame) in sum.iter_mut().enumerate() {
+                        let o = interp(&t.offset_keys, f as f32, t.smooth, |a, b, s| {
+                            [
+                                a[0] + s * (b[0] - a[0]),
+                                a[1] + s * (b[1] - a[1]),
+                                a[2] + s * (b[2] - a[2]),
+                            ]
+                        });
+                        for k in 0..3 {
+                            at_frame[k] += o[k];
+                        }
+                    }
+                }
+            }
+            if let Some(q) = &mut rotations {
+                enforce_quat_track_sign_continuity(q);
+            }
             channels.push(JointChannel {
                 joint_index: ji,
-                joint_name: t.joint.clone(),
-                times_sec: times,
+                joint_name: joint.clone(),
+                times_sec: times_template.clone(),
                 translations,
                 rotations,
             });
@@ -3231,7 +3249,10 @@ impl Recipe {
             let u_vals: Vec<f32> = (0..n)
                 .map(|f| {
                     let theta = match sampled_axis_deg.get(&src_idx) {
-                        Some((src_ax, degs)) => degs[f] * armature_core::dot(*src_ax, drv.axis),
+                        Some(tracks) => tracks
+                            .iter()
+                            .map(|(ax, degs)| degs[f] * armature_core::dot(*ax, drv.axis))
+                            .sum(),
                         None => 0.0,
                     };
                     let raw = ((theta - a0) / span).clamp(0.0, 1.0);
