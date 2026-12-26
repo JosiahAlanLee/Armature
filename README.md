@@ -11,6 +11,7 @@ cargo test --workspace --locked --offline
 cargo build --workspace --release --locked --offline
 ./target/release/armature validate helmet --master
 ./target/release/armature build helmet out/helmet.glb
+./target/release/armature preview helmet out/helmet.png
 ./target/release/armature condition helmet out/helmet-cond --size 512 --camera-normals --material-masks
 ./target/release/armature compare helmet out/helmet-compare --size 1024
 ./target/release/armature unwrap helmet out/helmet-uv --size 2048
@@ -32,6 +33,15 @@ Your own assets: write an `armature.recipe.v0.1` JSON file and pass its path whe
 ./target/release/armature rig examples/recipes/lever_switch.json out/switch-rig
 ./target/release/armature check-motion examples/recipes/lever_switch.json out/switch-motion --rig out/switch-rig
 ./target/release/armature animate examples/recipes/lever_switch.json out/switch.glb --rig out/switch-rig --metres
+```
+
+Look at what you made with `preview`, which draws a lit perspective picture in a second or two with shadows, reflections and see-through glass. It takes any fixture or recipe, plain or textured, at rest or in a clip:
+
+```sh
+./target/release/armature preview examples/recipes/cage_lamp.json out/lamp.png
+./target/release/armature preview examples/recipes/leaded_glass.json out/turntable.png --turntable 8
+./target/release/armature preview examples/recipes/lever_switch.json out/throw.png --clip THROW_ON
+./target/release/armature preview examples/recipes/lever_switch.json out/pin.png --focus pivot_pin
 ```
 
 Built-in fixtures are constructed procedurally in memory. Armature-generated GLBs are written in map units (32 u = 1 m); `--metres` on `build` and `animate` wraps the scene in one scaled node for glTF tools that expect metres. Untextured `build` preserves Wave 1–3 per-target GLB byte identity; `--surface <dir>` opts into `POSITION`/`NORMAL`/`TANGENT`/`TEXCOORD_0` and embedded `image/png` BaseColor/Normal/ORM maps; `animate` opts into glTF 2.0 `skins`, `JOINTS_0`/`WEIGHTS_0`, and `animations` (`256 MiB` default surface/rig working budget via `--max-memory-mib`).

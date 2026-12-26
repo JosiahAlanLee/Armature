@@ -1,3 +1,4 @@
+mod preview;
 mod reference;
 
 use armature_core::{Limits, Role, Scene};
@@ -43,6 +44,7 @@ Usage (<fixture> is a built-in fixture name or a path to a recipe .json; see doc
   armature validate <fixture> [--master]
   armature build <fixture> <output.glb> [--master] [--proxies-only | --surfaces-only] [--surface <surface_dir>] [--metres | --unit-scale <map_units_per_unit>] [--max-memory-mib <mib>]
   armature sockets <fixture> <output.json>
+  armature preview <fixture> <output.png> [options]
   armature condition <fixture> <out_dir> [options]
   armature reference <fixture> <output.svg> --sheet <reference.json> [--clip <name> --frame <n>]
   armature compare <fixture> <out_dir> [options]
@@ -68,6 +70,19 @@ e.g. examples/recipes/cage_lamp.json or examples/recipes/lever_switch.json (rigg
 
 Units: GLBs are written in map units (32 u = 1 m). --metres wraps the scene in one node scaled
 by 1/32 for glTF tools that expect metres; vertex, joint and animation data are unchanged.
+
+Preview options (a lit perspective picture for looking at the asset; glass is see-through):
+  --clip <name>                 Show an animation clip as a sheet of posed frames
+  --frame <n,n,...>             Frames to show (default: up to 8 spread over the clip)
+  --turntable <views>           Show this many views around the asset, one row per frame
+  --azimuth <deg>               Camera angle: 0 front (+X), 90 left side (+Y) (default: 35)
+  --elevation <deg>             Camera height angle (default: 20)
+  --focus <part>                Fill the frame with one part, leaving the rest in place
+  --surface <surface_dir>       Shade with a finished texture bundle
+  --rig <rig_dir>               Take the clip from a rig bundle instead of the recipe
+  --size <px>                   Pixels per tile (default: 1024 for one tile, 448 for a sheet)
+  --master                      Show the master-detail model
+  --include-shader-proxies      Draw proxy volumes too
 
 Condition options:
   --size <px>                   Square viewport size in pixels (default: 1024)
@@ -1894,6 +1909,7 @@ pub(crate) fn run_args(args: &[String]) -> Result<(), String> {
         "animate" => parse_and_run_animate(&args[1..]),
         "glb2iqm" => parse_and_run_glb2iqm(&args[1..]),
         "pose" => parse_and_run_pose(&args[1..]),
+        "preview" => preview::run(&args[1..]),
         "check-motion" => parse_and_run_check_motion(&args[1..]),
         _ => Err("invalid command; use --help".into()),
     }

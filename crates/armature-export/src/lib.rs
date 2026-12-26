@@ -35,8 +35,11 @@ fn flat_material_json(m: &Material) -> String {
 
 fn atlas_material_json(m: &Material) -> String {
     let emissive = emissive_json(m);
+    // The atlas carries color without opacity, so the material's own alpha goes in the factor.
+    let a = m.base_color[3];
+    let alpha = if a < 1.0 { "BLEND" } else { "OPAQUE" };
     format!(
-        r#"{{"name":"{}","pbrMetallicRoughness":{{"baseColorFactor":[1,1,1,1],"baseColorTexture":{{"index":0}},"metallicFactor":1,"roughnessFactor":1,"metallicRoughnessTexture":{{"index":2}}}},"normalTexture":{{"index":1,"scale":1}},"occlusionTexture":{{"index":2,"strength":1}},"alphaMode":"OPAQUE"{emissive}}}"#,
+        r#"{{"name":"{}","pbrMetallicRoughness":{{"baseColorFactor":[1,1,1,{a}],"baseColorTexture":{{"index":0}},"metallicFactor":1,"roughnessFactor":1,"metallicRoughnessTexture":{{"index":2}}}},"normalTexture":{{"index":1,"scale":1}},"occlusionTexture":{{"index":2,"strength":1}},"alphaMode":"{alpha}"{emissive}}}"#,
         m.name
     )
 }
@@ -320,7 +323,7 @@ pub struct TexturedGlbInput<'a> {
 ///
 /// Material binding rule:
 /// - `Role::Surface` materials share the single packed BaseColor (`sRGB`), Normal (`linear`, OpenGL `+Y` up),
-///   and ORM (`linear`, `R = AO`, `G = Roughness`, `B = Metallic`) textures with `baseColorFactor = [1,1,1,1]`,
+///   and ORM (`linear`, `R = AO`, `G = Roughness`, `B = Metallic`) textures with `baseColorFactor = [1,1,1,a]` (`BLEND` when `a < 1`),
 ///   `metallicFactor = 1.0`, `roughnessFactor = 1.0` so material factors are NEVER double-applied on top
 ///   of the atlas, while keeping stable distinct material names and part->material indices!
 /// - `Role::ShaderProxy` materials remain untextured (`BLEND` / `OPAQUE` from `m.base_color`), and proxy
