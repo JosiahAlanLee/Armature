@@ -17,6 +17,19 @@ armature check-motion examples/recipes/lever_switch.json out/switch-motion --rig
 armature animate examples/recipes/lever_switch.json out/switch.glb --rig out/switch-rig --metres
 ```
 
+While you work on a recipe, look at it:
+
+```sh
+armature preview my_lamp.json out/look.png                       # one three-quarter view
+armature preview my_lamp.json out/around.png --turntable 6       # all the way round
+armature preview my_lamp.json out/latch.png --focus latch        # close up on one part
+armature preview my_lamp.json out/open.png --clip OPEN           # the clip as a sheet of frames
+armature preview my_lamp.json out/final.png --surface out/lamp-surface
+```
+
+`--clip` reads the recipe's own rig, so there is no `rig` step to run first. A material whose
+`base_color` alpha is below 1 is see-through here and in both the plain and textured GLB.
+
 The CLI loads the file once and then refers to the asset by the recipe's `name`, so manifests
 from one stage (`unwrap`, `bake`, `rig`, ...) match the next stage as long as you pass the same
 recipe. A recipe may not reuse a built-in fixture name.

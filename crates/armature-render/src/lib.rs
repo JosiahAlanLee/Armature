@@ -15,6 +15,7 @@
 
 pub mod compare;
 pub mod encode;
+pub mod preview;
 
 use armature_core::{cross, dot, sub, Limits, Role, Scene, Vec3};
 use std::collections::BTreeSet;
