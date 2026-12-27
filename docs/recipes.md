@@ -354,6 +354,11 @@ are bound rigidly to the joint named by their `attachment`.
 - A track rotates its joint about `axis` (world and joint frames agree at rest) by the keyed angle
   in degrees, and/or moves it by `offset_keys` (`[frame, [dx, dy, dz]]`). Keys are held flat
   outside their range; `ease` is `smooth` (default) or `linear`.
+- Give a joint several tracks to turn it about several axes in one clip, each with its own keys
+  and ease (a hip that swings and splays, a head that turns and nods). They apply in the order
+  listed, each about its own fixed axis in the parent joint's frame: for a head, list the nod
+  first and the turn second. Offsets from several tracks add up. `driven` helpers read the summed
+  angle about their `axis`.
 - `frames` is the sample count. A `looping` clip samples frames `0..frames-1` and may key frame
   `frames` to close the loop.
 - `allowed_overlaps` lists part pairs that touch by design (a pin through a lever). Everything else

@@ -75,6 +75,27 @@ fn lever_switch_rig_samples_the_hinge() {
 }
 
 #[test]
+fn tracks_on_one_joint_turn_it_about_each_axis_in_listed_order() {
+    let mut r = example("lever_switch.json");
+    let clip = &mut r.rig.as_mut().unwrap().clips[0];
+    clip.tracks = [([0.0, 1.0, 0.0], 90.0), ([0.0, 0.0, 1.0], 90.0)]
+        .map(|(axis, deg)| TrackSpec {
+            joint: "lever".into(),
+            axis: Some(axis),
+            angle_keys: vec![(0.0, 0.0), (1.0, deg)],
+            offset_keys: Vec::new(),
+            smooth: true,
+        })
+        .to_vec();
+    let (.., anims) = r.rig_bundle(RigLimits::default()).unwrap();
+    let channel = &anims.clips[0].channels[0];
+    let q = channel.rotations.as_ref().unwrap()[1];
+    // Pitch takes +Z to +X, then yaw takes +X to +Y.
+    let up = armature_rig::quat_rotate_vec3(q, [0.0, 0.0, 1.0]);
+    assert!((up[1] - 1.0).abs() < 1e-5, "{up:?}");
+}
+
+#[test]
 fn errors_name_the_offending_field() {
     let base = r#"{"schema":"armature.recipe.v0.1","name":"t",
         "materials":[{"name":"iron","base_color":[0.1,0.1,0.1]}],
